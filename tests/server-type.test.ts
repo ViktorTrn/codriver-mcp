@@ -1,0 +1,198 @@
+import { describe, it, expect, vi, beforeEach, afterEach, afterAll } from 'vitest';
+
+vi.mock('../src/modules/input-controller.js', () => ({
+  inputController: { click: vi.fn(), type: vi.fn(), key: vi.fn() },
+}));
+
+vi.mock('../src/modules/window-manager.js', () => ({
+  windowManager: { getActiveWindow: vi.fn() },
+}));
+
+vi.mock('../src/modules/accessibility.js', () => ({
+  accessibilityReader: { getElementCenter: vi.fn(() => [500, 600]) },
+}));
+
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { createServer } from '../src/server.js';
+import { inputController } from '../src/modules/input-controller.js';
+import { windowManager } from '../src/modules/window-manager.js';
+
+const mockActive = vi.mocked(windowManager.getActiveWindow);
+const DIALOG = { id: 1, title: 'Tastenkürzelbefehl' };
+const TERMINAL = { id: 2, title: 'Terminal - vtl@mint: ~' };
+
+/** Each test gets its own server: the remembered window is per server */
+async function connect() {
+  const client = new Client({ name: 'test', version: '1.0.0' });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await createServer().connect(serverTransport);
+  await client.connect(clientTransport);
+  clients.push(client);
+  return async (name: string, args: Record<string, unknown>) => {
+    const result = await client.callTool({ name, arguments: args });
+    const text = (result.content as Array<{ text: string }>)[0]!.text;
+    return { text, isError: result.isError === true };
+  };
+}
+
+const clients: Client[] = [];
+
+afterAll(async () => {
+  await Promise.all(clients.map((client) => client.close()));
+});
+
+describe('desktop_type active window check', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  describe('Linux', () => {
+    beforeEach(() => {
+      vi.stubGlobal('process', { ...process, platform: 'linux' });
+    });
+
+    it('should name the window that received the text', async () => {
+      const call = await connect();
+      mockActive.mockResolvedValue(DIALOG);
+
+      const { text, isError } = await call('desktop_type', { text: 'hello' });
+
+      expect(isError).toBe(false);
+      expect(text).toBe('Typed: "hello" into "Tastenkürzelbefehl"');
+      expect(inputController.type).toHaveBeenCalledWith({ text: 'hello', slowly: false });
+    });
+
+    it('should stay quiet while the same window keeps the focus', async () => {
+      const call = await connect();
+      mockActive.mockResolvedValue(DIALOG);
+
+      await call('desktop_key', { key: 'ctrl+a' });
+      const { text } = await call('desktop_type', { text: 'hello' });
+
+      expect(text).toBe('Typed: "hello" into "Tastenkürzelbefehl"');
+    });
+
+    it('should note a window change since the previous action, and still type', async () => {
+      const call = await connect();
+      mockActive.mockResolvedValueOnce(TERMINAL); // after desktop_key
+      mockActive.mockResolvedValue(DIALOG);
+
+      await call('desktop_key', { key: 'enter' });
+      const { text, isError } = await call('desktop_type', { text: 'hello' });
+
+      expect(isError).toBe(false);
+      expect(text).toContain(
+        'Note: the active window changed since the previous action: "Terminal - vtl@mint: ~" -> "Tastenkürzelbefehl".',
+      );
+      expect(inputController.type).toHaveBeenCalled();
+    });
+
+    it('should not note a change on the first action of a session', async () => {
+      const call = await connect();
+      mockActive.mockResolvedValue(DIALOG);
+
+      const { text } = await call('desktop_type', { text: 'hello' });
+
+      expect(text).not.toContain('Note:');
+    });
+
+    it('should warn when the active window changes while typing', async () => {
+      const call = await connect();
+      mockActive.mockResolvedValueOnce(DIALOG); // before typing
+      mockActive.mockResolvedValueOnce(TERMINAL); // after typing
+
+      const { text, isError } = await call('desktop_type', { text: 'hello' });
+
+      expect(isError).toBe(false);
+      expect(text).toContain(
+        'Warning: the active window changed while typing: "Tastenkürzelbefehl" -> "Terminal - vtl@mint: ~".',
+      );
+    });
+
+    it('should describe a missing active window', async () => {
+      const call = await connect();
+      mockActive.mockResolvedValueOnce(DIALOG);
+      mockActive.mockResolvedValueOnce(null);
+
+      const { text } = await call('desktop_type', { text: 'hello' });
+
+      expect(text).toContain('"Tastenkürzelbefehl" -> no window');
+    });
+
+    it('should type without any note when the lookup fails', async () => {
+      const call = await connect();
+      mockActive.mockRejectedValue(new Error('xdotool is not installed'));
+
+      const { text, isError } = await call('desktop_type', { text: 'hello' });
+
+      expect(isError).toBe(false);
+      expect(text).toBe('Typed: "hello"');
+      expect(inputController.type).toHaveBeenCalled();
+    });
+
+    it('should type when expectWindow matches, ignoring case', async () => {
+      const call = await connect();
+      mockActive.mockResolvedValue(DIALOG);
+
+      const { isError } = await call('desktop_type', { text: 'hello', expectWindow: 'tastenkürzel' });
+
+      expect(isError).toBe(false);
+      expect(inputController.type).toHaveBeenCalled();
+    });
+
+    it('should refuse to type into another window than expectWindow', async () => {
+      const call = await connect();
+      mockActive.mockResolvedValue(TERMINAL);
+
+      const { text, isError } = await call('desktop_type', { text: 'hello', expectWindow: 'Tastenkürzel' });
+
+      expect(isError).toBe(true);
+      expect(text).toBe(
+        'Error: Nothing typed. Expected "Tastenkürzel", but the active window is "Terminal - vtl@mint: ~".',
+      );
+      expect(inputController.type).not.toHaveBeenCalled();
+    });
+
+    it('should refuse expectWindow when the active window cannot be determined', async () => {
+      const call = await connect();
+      mockActive.mockRejectedValue(new Error('xdotool is not installed'));
+
+      const { text, isError } = await call('desktop_type', { text: 'hello', expectWindow: 'Tastenkürzel' });
+
+      expect(isError).toBe(true);
+      expect(text).toContain('the active window could not be determined');
+      expect(inputController.type).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('Windows', () => {
+    beforeEach(() => {
+      vi.stubGlobal('process', { ...process, platform: 'win32' });
+    });
+
+    it('should not look up the active window unless asked to', async () => {
+      const call = await connect();
+
+      await call('desktop_key', { key: 'enter' });
+      const { text } = await call('desktop_type', { text: 'hello' });
+
+      expect(text).toBe('Typed: "hello"');
+      expect(mockActive).not.toHaveBeenCalled();
+    });
+
+    it('should honour expectWindow', async () => {
+      const call = await connect();
+      mockActive.mockResolvedValue(TERMINAL);
+
+      const { isError } = await call('desktop_type', { text: 'hello', expectWindow: 'Notepad' });
+
+      expect(isError).toBe(true);
+      expect(inputController.type).not.toHaveBeenCalled();
+    });
+  });
+});

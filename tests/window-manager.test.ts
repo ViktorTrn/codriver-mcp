@@ -275,6 +275,36 @@ describe('WindowManager', () => {
       vi.unstubAllGlobals();
     });
 
+    describe('getActiveWindow', () => {
+      const xdotool = (name: string | Error, active: string | Error = '77594627\n'): Responder =>
+        (args) => (args[0] === 'getactivewindow' ? active : name);
+
+      it('should return the id and title of the active window', async () => {
+        mockCommands(mockExecFile, { xdotool: xdotool('Terminal - vtl@mint: ~\n') });
+
+        expect(await wm.getActiveWindow()).toEqual({ id: 77594627, title: 'Terminal - vtl@mint: ~' });
+        expect(callsOf(mockExecFile, 'xdotool')).toEqual([['getactivewindow'], ['getwindowname', '77594627']]);
+      });
+
+      it('should return null when no window is active', async () => {
+        mockCommands(mockExecFile, { xdotool: xdotool('', exitError(1)) });
+
+        expect(await wm.getActiveWindow()).toBeNull();
+      });
+
+      it('should return an empty title for a window closed in the meantime', async () => {
+        mockCommands(mockExecFile, { xdotool: xdotool(exitError(1, 'BadWindow')) });
+
+        expect(await wm.getActiveWindow()).toEqual({ id: 77594627, title: '' });
+      });
+
+      it('should reject a Wayland session', async () => {
+        stubLinux('wayland');
+
+        await expect(wm.getActiveWindow()).rejects.toThrow(/Wayland/);
+      });
+    });
+
     describe('listWindows', () => {
       it('should list windows from wmctrl with their process names', async () => {
         mockDesktop();

@@ -12,7 +12,7 @@ import { windowManager } from './modules/window-manager.js';
 import { accessibilityReader } from './modules/accessibility.js';
 import { appLauncher } from './modules/app-launcher.js';
 import { ocrEngine } from './modules/ocr-engine.js';
-import type { Coordinate } from './types/index.js';
+import type { ActiveWindow, Coordinate } from './types/index.js';
 
 export function createServer(): McpServer {
   const server = new McpServer(
@@ -26,6 +26,24 @@ export function createServer(): McpServer {
       },
     }
   );
+
+  // Active window after the previous input action: undefined = not known, null = none active.
+  // desktop_type compares against it to notice focus that moved without CoDriver's doing.
+  let lastActiveWindow: ActiveWindow | null | undefined;
+
+  /** Active window, or undefined if it cannot be determined; never fails the calling tool */
+  async function lookUpActiveWindow(): Promise<ActiveWindow | null | undefined> {
+    try {
+      return await windowManager.getActiveWindow();
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** Remember where the focus is after an input action. Linux only: the lookup is slow elsewhere. */
+  async function rememberActiveWindow(): Promise<void> {
+    if (process.platform === 'linux') lastActiveWindow = await lookUpActiveWindow();
+  }
 
   // === Phase 1: Core Tools ===
 
@@ -163,6 +181,7 @@ export function createServer(): McpServer {
         button: button ?? 'left',
         doubleClick: doubleClick ?? false,
       });
+      await rememberActiveWindow();
 
       return {
         content: [
@@ -181,7 +200,10 @@ export function createServer(): McpServer {
       title: 'Desktop Type',
       description:
         'Type text at the current cursor position or into a specific UI element. ' +
-        'Provide ref to first click the element, then type.',
+        'Provide ref to first click the element, then type. ' +
+        'The result names the window that received the text and notes if the active window ' +
+        'changed since the previous action or while typing. ' +
+        'Provide expectWindow to refuse typing unless that window is active.',
       inputSchema: {
         text: z.string().describe('Text to type'),
         ref: z
@@ -192,12 +214,16 @@ export function createServer(): McpServer {
           .boolean()
           .optional()
           .describe('Type one character at a time (for apps with key handlers)'),
+        expectWindow: z
+          .string()
+          .optional()
+          .describe('Title the active window must contain (case-insensitive). Nothing is typed otherwise.'),
       },
       annotations: {
         destructiveHint: true,
       },
     },
-    async ({ text, ref, slowly }) => {
+    async ({ text, ref, slowly, expectWindow }) => {
       // If ref provided, click the element first to focus it
       if (ref) {
         const center = accessibilityReader.getElementCenter(ref);
@@ -210,18 +236,47 @@ export function createServer(): McpServer {
         await inputController.click({ coordinate: center });
       }
 
+      // The lookup is cheap on Linux; elsewhere it lists all windows, so only do it on request
+      const checkWindow = process.platform === 'linux' || expectWindow !== undefined;
+      const before = checkWindow ? await lookUpActiveWindow() : undefined;
+
+      if (expectWindow !== undefined) {
+        const title = before?.title;
+        if (title === undefined || !title.toLowerCase().includes(expectWindow.toLowerCase())) {
+          const actual =
+            before === undefined ? 'the active window could not be determined'
+            : before === null ? 'no window is active'
+            : `the active window is "${before.title}"`;
+          return {
+            content: [{ type: 'text' as const, text: `Error: Nothing typed. Expected "${expectWindow}", but ${actual}.` }],
+            isError: true,
+          };
+        }
+      }
+
+      const notes: string[] = [];
+      if (before !== undefined && lastActiveWindow !== undefined && before?.id !== lastActiveWindow?.id) {
+        notes.push(
+          `Note: the active window changed since the previous action: ${describeWindow(lastActiveWindow)} -> ${describeWindow(before)}.`,
+        );
+      }
+
       await inputController.type({ text, slowly: slowly ?? false });
 
+      const after = checkWindow ? await lookUpActiveWindow() : undefined;
+      if (before !== undefined && after !== undefined && before?.id !== after?.id) {
+        notes.push(
+          `Warning: the active window changed while typing: ${describeWindow(before)} -> ${describeWindow(after)}. ` +
+            'Part of the text may have gone to the other window.',
+        );
+      }
+      if (process.platform === 'linux') lastActiveWindow = after;
+
       const truncated = text.length > 50 ? text.slice(0, 50) + '...' : text;
+      const typed = ref ? `Clicked ${ref} and typed: "${truncated}"` : `Typed: "${truncated}"`;
+      const target = before ? ` into ${describeWindow(before)}` : '';
       return {
-        content: [
-          {
-            type: 'text' as const,
-            text: ref
-              ? `Clicked ${ref} and typed: "${truncated}"`
-              : `Typed: "${truncated}"`,
-          },
-        ],
+        content: [{ type: 'text' as const, text: [typed + target, ...notes].join('\n') }],
       };
     }
   );
@@ -252,6 +307,7 @@ export function createServer(): McpServer {
     },
     async ({ key, repeat }) => {
       await inputController.key({ key, repeat: repeat ?? 1 });
+      await rememberActiveWindow();
       return {
         content: [
           {
@@ -299,6 +355,7 @@ export function createServer(): McpServer {
         direction,
         amount: amount ?? 3,
       });
+      await rememberActiveWindow();
       return {
         content: [
           {
@@ -352,6 +409,7 @@ export function createServer(): McpServer {
 
       if (action === 'focus' && title) {
         await windowManager.focusWindow(title);
+        await rememberActiveWindow();
         return {
           content: [
             {
@@ -559,6 +617,7 @@ export function createServer(): McpServer {
       }
 
       await inputController.drag({ startCoordinate: [sx, sy], endCoordinate: [ex, ey] });
+      await rememberActiveWindow();
 
       return {
         content: [{
@@ -686,6 +745,11 @@ async function resolvePoint(screen: number | undefined, x: number, y: number): P
 /** Describe a point for tool output, including the conversion when screen was used */
 function describePoint(screen: number | undefined, x: number, y: number, [dx, dy]: Coordinate): string {
   return screen == null ? `(${x}, ${y})` : `(${x}, ${y}) on screen ${screen} = desktop (${dx}, ${dy})`;
+}
+
+/** Name a window for tool output */
+function describeWindow(win: ActiveWindow | null): string {
+  return win ? `"${win.title}"` : 'no window';
 }
 
 /** Turn a thrown error into an MCP error result */
