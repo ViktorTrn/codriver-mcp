@@ -177,6 +177,42 @@ describe('InputController', () => {
 
       expect(robot.keyTap).toHaveBeenCalledWith('escape');
     });
+
+    it('should treat super as the Super/Windows modifier', async () => {
+      await controller.key({ key: 'super+v' });
+
+      expect(robot.keyTap).toHaveBeenCalledWith('v', ['command']);
+    });
+
+    it('should press the plus key by name', async () => {
+      await controller.key({ key: 'ctrl+plus' });
+
+      expect(robot.keyTap).toHaveBeenCalledWith('+', ['control']);
+    });
+
+    it('should pass on key names robotjs knows natively', async () => {
+      await controller.key({ key: 'audio_mute' });
+
+      expect(robot.keyTap).toHaveBeenCalledWith('audio_mute');
+    });
+
+    it('should reject an unknown key name without pressing anything', async () => {
+      await expect(controller.key({ key: 'hyper+v' })).rejects.toThrow('Unknown key "hyper" in "hyper+v"');
+
+      expect(robot.keyTap).not.toHaveBeenCalled();
+    });
+
+    it('should reject an empty part of a combination', async () => {
+      await expect(controller.key({ key: 'ctrl++' })).rejects.toThrow('Empty key in "ctrl++"');
+
+      expect(robot.keyTap).not.toHaveBeenCalled();
+    });
+
+    it('should reject more than one non-modifier key', async () => {
+      await expect(controller.key({ key: 'a+b' })).rejects.toThrow('more than one non-modifier key');
+
+      expect(robot.keyTap).not.toHaveBeenCalled();
+    });
   });
 
   describe('scroll (macOS - Swift/CGEvent)', () => {

@@ -237,7 +237,7 @@ export function createServer(): McpServer {
         key: z
           .string()
           .describe(
-            'Key or combination to press (e.g. "enter", "ctrl+c", "alt+tab", "f5")'
+            'Key or combination to press (e.g. "enter", "ctrl+c", "alt+tab", "f5", "super+v", "ctrl+plus"). Unknown key names are rejected.'
           ),
         repeat: z
           .number()
