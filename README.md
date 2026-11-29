@@ -66,7 +66,7 @@ CoDriver requires two system permissions. Grant them in **System Settings > Priv
 CoDriver drives the desktop through standard X11 tools. Install them once:
 
 ```bash
-sudo apt install wmctrl xdotool x11-utils imagemagick libgtk-3-bin python3-pyatspi
+sudo apt install wmctrl xdotool x11-utils x11-xserver-utils imagemagick libgtk-3-bin python3-pyatspi
 ```
 
 | Package | Provides | Used for |
@@ -74,6 +74,7 @@ sudo apt install wmctrl xdotool x11-utils imagemagick libgtk-3-bin python3-pyats
 | `wmctrl` | `wmctrl` | Listing, focusing and closing windows |
 | `xdotool` | `xdotool` | Active window, typing text (honours the keyboard layout) |
 | `x11-utils` | `xwininfo`, `xprop` | Exact window geometry including the frame |
+| `x11-xserver-utils` | `xrandr` | Listing displays (via screenshot-desktop) |
 | `imagemagick` | `import` | Screenshots (via screenshot-desktop) |
 | `libgtk-3-bin` | `gtk-launch` | Launching applications from their desktop entry |
 | `python3-pyatspi` | pyatspi | Reading the accessibility tree (AT-SPI) |
@@ -89,8 +90,8 @@ Notes:
 - **Accessibility** works out of the box for GTK applications. Qt applications need
   `QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1`, Chromium/Electron applications `--force-renderer-accessibility`;
   without it they only expose their window. Use `desktop_ocr` or screenshots for those.
-- **`desktop_read_ui` only returns elements that are currently showing** (closed menus and
-  inactive tabs have no position to click), limited to 2000 elements per call.
+- **`desktop_read_ui` only returns elements that are currently showing** (closed menus,
+  inactive tabs and minimized windows have no position to click), limited to 2000 elements per call.
 - **`desktop_screenshot` without `screen`** captures the primary output. With several monitors,
   pass `screen` (from `desktop_displays`) to both the screenshot and the click so coordinates match.
 - **`desktop_screenshot` with `windowTitle`** crops the screen to the window's position, so a

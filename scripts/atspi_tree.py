@@ -9,7 +9,7 @@ Every element has the shape the Node side expects (RawUIElement):
 
 Positions are desktop pixels, so the centre of an element can be clicked directly.
 Only elements that are currently showing are included: hidden ones (closed menus,
-inactive tabs) have no usable position.
+inactive tabs, minimized windows) have no usable position.
 
 Window selection:
     --title=TEXT  windows whose title contains TEXT, else windows of applications
@@ -121,15 +121,14 @@ def read_bounds(acc):
         return None, None
 
 
-def serialize(acc, depth, max_depth, budget, is_root=False):
+def serialize(acc, depth, max_depth, budget):
     """Convert an accessible and its showing descendants; None if it should be skipped."""
     if budget.left <= 0:
         budget.truncated = True
         return None
     try:
         states = acc.getState()
-        showing = has(states, pyatspi.STATE_SHOWING)
-        if not showing and not is_root:
+        if not has(states, pyatspi.STATE_SHOWING):
             return None
         role = acc.getRole()
         name = acc.name or None
@@ -147,7 +146,7 @@ def serialize(acc, depth, max_depth, budget, is_root=False):
         }
         budget.left -= 1
 
-        if showing and depth < max_depth:
+        if depth < max_depth:
             count = acc.childCount
             if count > MAX_CHILDREN:
                 budget.truncated = True
@@ -189,9 +188,15 @@ def is_active(window):
     return states is not None and has(states, pyatspi.STATE_ACTIVE)
 
 
-def is_showing(window):
+def is_visible(window):
+    """On screen: showing and not minimized. GTK keeps SHOWING set on a minimized window
+    (and on everything inside it), so ICONIFIED has to be checked as well."""
     states = state_of(window)
-    return states is not None and has(states, pyatspi.STATE_SHOWING)
+    return (
+        states is not None
+        and has(states, pyatspi.STATE_SHOWING)
+        and not has(states, pyatspi.STATE_ICONIFIED)
+    )
 
 
 def safe(getter, default=None):
@@ -202,21 +207,20 @@ def safe(getter, default=None):
 
 
 def select_windows(desktop, title, pid):
-    windows = list(top_level_windows(desktop))
+    """Windows to dump. Windows that are not on screen never qualify: their elements would
+    come with positions where something else is shown."""
+    windows = [(app, w) for app, w in top_level_windows(desktop) if is_visible(w)]
 
     if title:
         needle = title.lower()
         by_title = [w for _, w in windows if needle in (safe(lambda: w.name) or "").lower()]
         if by_title:
             return by_title
-        return [
-            w for app, w in windows
-            if needle in (safe(lambda: app.name) or "").lower() and is_showing(w)
-        ]
+        return [w for app, w in windows if needle in (safe(lambda: app.name) or "").lower()]
 
     if pid is not None:
         own = [w for app, w in windows if safe(app.get_process_id) == pid]
-        return [w for w in own if is_active(w)] or [w for w in own if is_showing(w)]
+        return [w for w in own if is_active(w)] or own
 
     return [
         w for _, w in windows
@@ -241,7 +245,7 @@ def main():
     budget = Budget(args.max_nodes)
     result = []
     for window in select_windows(desktop, args.title, args.pid):
-        element = serialize(window, 0, args.depth, budget, is_root=True)
+        element = serialize(window, 0, args.depth, budget)
         if element is not None:
             result.append(element)
 

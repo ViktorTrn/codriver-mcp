@@ -10,13 +10,48 @@ vi.mock('node:child_process', () => ({
   spawn: vi.fn(),
 }));
 
+// Linux looks processes up in /proc; those reads are answered from a table (see mockProc),
+// everything else, such as the desktop entry fixtures, goes to the real file system
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs/promises')>();
+  return { ...actual, readFile: vi.fn(actual.readFile), readlink: vi.fn(actual.readlink) };
+});
+
 import { execFile, spawn } from 'node:child_process';
+import { readFile, readlink } from 'node:fs/promises';
 import { AppLauncher, parseDesktopEntry, scoreDesktopEntry } from '../src/modules/app-launcher.js';
 import { callsOf, exitError, mockCommands, stubLinux } from './helpers/linux.js';
 import type { Responder } from './helpers/linux.js';
 
 const mockExecFile = vi.mocked(execFile);
 const mockSpawn = vi.mocked(spawn);
+const mockReadFile = vi.mocked(readFile);
+const mockReadlink = vi.mocked(readlink);
+const actualFs = await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises');
+
+/** A process as /proc describes it: kernel name (15 characters at most), arguments, executable */
+interface Proc {
+  comm: string;
+  argv: string[];
+  exe?: string;
+}
+
+/** Answer reads of /proc/<pid>/{comm,cmdline,exe} from a table; unknown PIDs do not exist */
+function mockProc(table: Record<number, Proc>) {
+  mockReadFile.mockImplementation((async (path: unknown, ...rest: unknown[]) => {
+    const match = /^\/proc\/(\d+)\/(comm|cmdline)$/.exec(String(path));
+    if (!match) return (actualFs.readFile as (...args: unknown[]) => unknown)(path, ...rest);
+    const proc = table[Number(match[1])];
+    if (!proc) throw new Error('ENOENT');
+    return match[2] === 'comm' ? `${proc.comm}\n` : `${proc.argv.join('\0')}\0`;
+  }) as never);
+  mockReadlink.mockImplementation((async (path: unknown) => {
+    const match = /^\/proc\/(\d+)\/exe$/.exec(String(path));
+    const exe = match ? table[Number(match[1])]?.exe : undefined;
+    if (!exe) throw new Error('EACCES');
+    return exe;
+  }) as never);
+}
 
 function mockExecSuccess(stdout = '') {
   mockExecFile.mockImplementation((...args: unknown[]) => {
@@ -245,6 +280,13 @@ describe('AppLauncher', () => {
     // The launcher binary differs from the process name (firefox-bin)
     const FIREFOX = '[Desktop Entry]\nName=Firefox Web Browser\nExec=firefox %u\nStartupWMClass=firefox\nType=Application\n';
 
+    // The processes behind the windows in WMCTRL_LIST
+    const PROCS: Record<number, Proc> = {
+      11665: { comm: 'firefox-bin', argv: ['/usr/lib/firefox/firefox-bin'], exe: '/usr/lib/firefox/firefox-bin' },
+      13822: { comm: 'xfce4-terminal', argv: ['xfce4-terminal'], exe: '/usr/bin/xfce4-terminal' },
+      20001: { comm: 'gnome-calculato', argv: ['/usr/bin/gnome-calculator'], exe: '/usr/bin/gnome-calculator' },
+    };
+
     const WMCTRL_LIST = [
       '0x04400003  0 11665  Navigator.firefox     mint Übersicht — Mozilla Firefox',
       '0x04a00003  0 13822  xfce4-terminal.Xfce4-terminal  mint Terminal',
@@ -290,6 +332,13 @@ describe('AppLauncher', () => {
       // A user entry overrides the system one with the same ID
       writeFileSync(join(system, 'editor.desktop'), '[Desktop Entry]\nName=System Editor\nExec=system-editor\n');
       writeFileSync(join(user, 'editor.desktop'), '[Desktop Entry]\nName=My Editor\nExec=my-editor\n');
+      // Entries in subdirectories, as Wine creates them
+      mkdirSync(join(user, 'wine', 'Programs'), { recursive: true });
+      writeFileSync(join(user, 'wine', 'Programs', 'notepad.desktop'), '[Desktop Entry]\nName=Notepad Plus\nExec=wine notepad.exe\n');
+      // Linux Mint ships KDE variants of its tools next to the regular entries
+      mkdirSync(join(system, 'kde4'));
+      writeFileSync(join(system, 'backup.desktop'), '[Desktop Entry]\nName=Backup Tool\nExec=mintbackup\nNotShowIn=KDE;\n');
+      writeFileSync(join(system, 'kde4', 'backup.desktop'), '[Desktop Entry]\nName=Backup Tool\nExec=mintbackup\nOnlyShowIn=KDE;\n');
     });
 
     afterAll(() => {
@@ -300,7 +349,9 @@ describe('AppLauncher', () => {
       stubLinux('x11', { kill });
       process.env.XDG_DATA_HOME = join(dataDir, 'home');
       process.env.XDG_DATA_DIRS = [join(dataDir, 'system'), join(dataDir, 'missing')].join(delimiter);
+      process.env.XDG_CURRENT_DESKTOP = 'XFCE';
       mockSpawnOutcome();
+      mockProc(PROCS);
     });
 
     afterEach(() => {
@@ -341,6 +392,24 @@ describe('AppLauncher', () => {
         // The overridden system entry is gone, so its name is started as a plain executable
         await launcher.launch('System Editor');
         expect(mockSpawn.mock.calls[0]![0]).toBe('System Editor');
+      });
+
+      it('should find entries in subdirectories and launch them by their joined ID', async () => {
+        await launcher.launch('Notepad Plus');
+
+        // wine/Programs/notepad.desktop: the ID gtk-launch expects joins the path with "-"
+        expect(mockSpawn.mock.calls[0]![0]).toBe('gtk-launch');
+        expect(mockSpawn.mock.calls[0]![1]).toEqual(['wine-Programs-notepad']);
+      });
+
+      it('should prefer the regular entry over a variant for another desktop', async () => {
+        await launcher.launch('Backup Tool');
+        expect(mockSpawn.mock.calls[0]![1]).toEqual(['backup']);
+
+        mockSpawn.mockClear();
+        process.env.XDG_CURRENT_DESKTOP = 'KDE';
+        await launcher.launch('Backup Tool');
+        expect(mockSpawn.mock.calls[0]![1]).toEqual(['kde4-backup']);
       });
 
       it('should not leave pipes open that keep the call waiting for the app to exit', async () => {
@@ -450,10 +519,37 @@ describe('AppLauncher', () => {
         await expect(launcher.isRunning('Firefox')).resolves.toBe(true);
       });
 
-      it('should return false when the lookup fails', async () => {
+      it('should report a failed lookup instead of claiming the app is not running', async () => {
         mockProcesses([], { pgrep: exitError(3) });
 
-        await expect(launcher.isRunning('firefox')).resolves.toBe(false);
+        await expect(launcher.isRunning('firefox')).rejects.toThrow(
+          'Failed to check whether "firefox" is running'
+        );
+      });
+
+      it('should say how to install a missing tool', async () => {
+        mockProcesses([], { pgrep: exitError('ENOENT') });
+        await expect(launcher.isRunning('firefox')).rejects.toThrow('pgrep is not installed');
+
+        mockProcesses([11665], { wmctrl: exitError('ENOENT') });
+        await expect(launcher.isRunning('firefox')).rejects.toThrow('sudo apt install wmctrl');
+      });
+
+      it('should not take a program sharing the first 15 characters for the app', async () => {
+        // Both run under the kernel name "xdg-desktop-por"
+        mockProcesses([700]);
+        mockProc({
+          700: { comm: 'xdg-desktop-por', argv: ['/usr/libexec/xdg-desktop-portal-gtk'], exe: '/usr/libexec/xdg-desktop-portal-gtk' },
+        });
+
+        await expect(launcher.isRunning('xdg-desktop-portal')).resolves.toBe(false);
+      });
+
+      it('should trust the kernel name for short names without inspecting /proc', async () => {
+        mockProcesses([13822]);
+
+        await expect(launcher.isRunning('xfce4-terminal')).resolves.toBe(true);
+        expect(mockReadFile.mock.calls.filter(([path]) => String(path).startsWith('/proc/'))).toEqual([]);
       });
 
       it('should reject Wayland sessions instead of claiming the app is not running', async () => {
@@ -494,6 +590,55 @@ describe('AppLauncher', () => {
 
         expect(kill.mock.calls).toEqual([[4242, 'SIGTERM'], [4243, 'SIGTERM']]);
         expect(callsOf(mockExecFile, 'wmctrl')).toEqual([['-l', '-p', '-x']]);
+      });
+
+      it('should only signal the processes whose full name matches', async () => {
+        mockProcesses([700, 701, 702]);
+        mockProc({
+          700: { comm: 'xdg-desktop-por', argv: ['/usr/libexec/xdg-desktop-portal'], exe: '/usr/libexec/xdg-desktop-portal' },
+          701: { comm: 'xdg-desktop-por', argv: ['/usr/libexec/xdg-desktop-portal-gtk'], exe: '/usr/libexec/xdg-desktop-portal-gtk' },
+          702: { comm: 'xdg-desktop-por', argv: ['/usr/libexec/xdg-desktop-portal-xapp'] },
+        });
+
+        await launcher.quit('xdg-desktop-portal');
+
+        expect(kill.mock.calls).toEqual([[700, 'SIGTERM']]);
+      });
+
+      it('should recognise a script by the path its interpreter runs', async () => {
+        mockProcesses([710]);
+        mockProc({
+          710: {
+            comm: 'some-long-pytho',
+            argv: ['/usr/bin/python3', '/usr/bin/some-long-python-tool', '--tray'],
+            exe: '/usr/bin/python3.12',
+          },
+        });
+
+        await launcher.quit('Some-Long-Python-Tool');
+
+        expect(kill.mock.calls).toEqual([[710, 'SIGTERM']]);
+      });
+
+      it('should tell a 15 character name from a longer one starting with it', async () => {
+        mockProcesses([720, 721]);
+        mockProc({
+          720: { comm: 'accounts-daemon', argv: ['/usr/libexec/accounts-daemon'] },
+          721: { comm: 'accounts-daemon', argv: ['/usr/libexec/accounts-daemon-helper'] },
+        });
+
+        await launcher.quit('accounts-daemon');
+
+        expect(kill.mock.calls).toEqual([[720, 'SIGTERM']]);
+      });
+
+      it('should not signal a process it cannot confirm', async () => {
+        // Exited in the meantime: nothing in /proc
+        mockProcesses([730]);
+        mockProc({});
+
+        await expect(launcher.quit('xdg-desktop-portal')).rejects.toThrow('no running process found');
+        expect(kill).not.toHaveBeenCalled();
       });
 
       it('should never signal the server itself', async () => {
@@ -547,6 +692,18 @@ describe('AppLauncher', () => {
         expect(binary('"/usr/bin/gimp-2.10" %U')).toBe('gimp-2.10');
         expect(binary('env LANG=C xed %U')).toBe('xed');
         expect(binary('/usr/bin/flatpak run --branch=stable --command=xed org.x.editor @@u %U @@')).toBe('xed');
+      });
+
+      it('should mark entries meant for another desktop as hidden from the menu', () => {
+        const kdeOnly = '[Desktop Entry]\nName=X\nExec=x\nOnlyShowIn=KDE;LXQt;\n';
+        const notKde = '[Desktop Entry]\nName=X\nExec=x\nNotShowIn=KDE;\n';
+
+        expect(parseDesktopEntry('x', kdeOnly, ['XFCE'])!.noDisplay).toBe(true);
+        expect(parseDesktopEntry('x', kdeOnly, ['KDE'])!.noDisplay).toBe(false);
+        expect(parseDesktopEntry('x', notKde, ['XFCE'])!.noDisplay).toBe(false);
+        expect(parseDesktopEntry('x', notKde, ['ubuntu', 'KDE'])!.noDisplay).toBe(true);
+        // Without a known desktop an OnlyShowIn entry is not for us either
+        expect(parseDesktopEntry('x', kdeOnly, [])!.noDisplay).toBe(true);
       });
 
       it('should reject entries that cannot be launched', () => {
