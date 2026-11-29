@@ -6,7 +6,7 @@
  */
 
 import { execFile, spawn } from 'node:child_process';
-import { readdir, readFile } from 'node:fs/promises';
+import { readdir, readFile, readlink } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, delimiter, join } from 'node:path';
 import { promisify } from 'node:util';
@@ -19,6 +19,12 @@ const execFileAsync = promisify(execFile);
 /** How long gtk-launch may take to hand over to the application */
 const LAUNCHER_TIMEOUT_MS = 15000;
 
+/** Longest process name the kernel keeps (TASK_COMM_LEN - 1); longer names are cut off */
+const COMM_MAX = 15;
+
+/** How deep desktop entries are searched below an applications directory */
+const MAX_DESKTOP_DIR_DEPTH = 4;
+
 /** The parts of a freedesktop.org desktop entry needed to find and launch an application */
 export interface DesktopEntry {
   /** Desktop file ID, the argument gtk-launch expects (file name without .desktop) */
@@ -29,20 +35,32 @@ export interface DesktopEntry {
   binary: string;
   /** WM_CLASS of the application's windows, if the entry declares it (StartupWMClass) */
   wmClass: string;
+  /** Not shown in the application menu: NoDisplay, or meant for another desktop (OnlyShowIn/NotShowIn) */
   noDisplay: boolean;
+}
+
+/** Desktop environments of the session, e.g. ["X-Cinnamon"] or ["ubuntu", "GNOME"] */
+function currentDesktops(): string[] {
+  return (process.env.XDG_CURRENT_DESKTOP ?? '').split(':').filter(Boolean);
 }
 
 /**
  * Parse the [Desktop Entry] group of a .desktop file.
  * Returns null for entries that cannot be launched (hidden, not an application, no Exec).
  */
-export function parseDesktopEntry(id: string, content: string): DesktopEntry | null {
+export function parseDesktopEntry(
+  id: string,
+  content: string,
+  desktops: string[] = currentDesktops(),
+): DesktopEntry | null {
   const names: string[] = [];
   let exec = '';
   let wmClass = '';
   let type = 'Application';
   let hidden = false;
   let noDisplay = false;
+  let onlyShowIn: string[] | null = null;
+  let notShowIn: string[] = [];
   let inEntry = false;
 
   for (const rawLine of content.split('\n')) {
@@ -61,10 +79,16 @@ export function parseDesktopEntry(id: string, content: string): DesktopEntry | n
     else if (key === 'Type') type = value;
     else if (key === 'Hidden') hidden = value === 'true';
     else if (key === 'NoDisplay') noDisplay = value === 'true';
+    else if (key === 'OnlyShowIn') onlyShowIn = value.split(';').filter(Boolean);
+    else if (key === 'NotShowIn') notShowIn = value.split(';').filter(Boolean);
   }
 
   if (hidden || type !== 'Application' || !exec) return null;
-  return { id, names, binary: execBinary(exec), wmClass, noDisplay };
+  // Variants for another desktop (e.g. kde4/*.desktop with OnlyShowIn=KDE) rank below the regular entry
+  const otherDesktop =
+    (onlyShowIn !== null && !onlyShowIn.some((d) => desktops.includes(d))) ||
+    notShowIn.some((d) => desktops.includes(d));
+  return { id, names, binary: execBinary(exec), wmClass, noDisplay: noDisplay || otherDesktop };
 }
 
 /** Executable name of an Exec line, skipping an `env VAR=value` prefix and unwrapping flatpak */
@@ -294,13 +318,15 @@ try {
   }
 
   private async isRunningLinux(appName: string): Promise<boolean> {
-    // Outside the try: under Wayland "not running" would be a wrong answer, not a failed lookup
     assertX11();
     try {
       const { pids, windows } = await this.findAppLinux(appName);
       return pids.length > 0 || windows.length > 0;
-    } catch {
-      return false;
+    } catch (error) {
+      // "Nothing matches" is not an error (see pgrepLinux). What arrives here, such as a
+      // missing tool, leaves the state unknown, and "not running" would be a wrong answer
+      const msg = error instanceof Error ? error.message : String(error);
+      throw new Error(`Failed to check whether "${appName}" is running: ${msg}`);
     }
   }
 
@@ -326,15 +352,50 @@ try {
   /** PIDs of the processes with one of the given names (case-insensitive) */
   private async pgrepLinux(names: string[]): Promise<number[]> {
     // pgrep matches the kernel's process name, which is cut off after 15 characters
-    const pattern = names.map((n) => escapeRegex(n.slice(0, 15))).join('|');
+    const pattern = names.map((n) => escapeRegex(n.slice(0, COMM_MAX))).join('|');
+    let pids: number[];
     try {
       const { stdout } = await runTool('pgrep', ['-x', '-i', '--', `(${pattern})`]);
-      return stdout.split('\n').map(Number).filter((pid) => Number.isInteger(pid) && pid > 0);
+      pids = stdout.split('\n').map(Number).filter((pid) => Number.isInteger(pid) && pid > 0);
     } catch (error) {
       // pgrep exits 1 when nothing matches
       if (exitCode(error) === 1) return [];
       throw error;
     }
+
+    // A name that fills the 15 characters also matches every other program starting with it
+    // (xdg-desktop-portal and xdg-desktop-portal-gtk both run as "xdg-desktop-por"), so those
+    // matches are confirmed against the full name before anything is closed or signalled
+    const wanted = names.map((n) => n.toLowerCase());
+    if (wanted.every((n) => n.length < COMM_MAX)) return pids;
+    const confirmed = await Promise.all(
+      pids.map(async (pid) => ((await this.hasProcessNameLinux(pid, wanted)) ? pid : null))
+    );
+    return confirmed.filter((pid): pid is number => pid !== null);
+  }
+
+  /** Whether a process really carries one of the (lower-case) names, not just its first 15 characters */
+  private async hasProcessNameLinux(pid: number, wanted: string[]): Promise<boolean> {
+    const read = async (file: string): Promise<string> => {
+      try {
+        return await readFile(`/proc/${pid}/${file}`, 'utf8');
+      } catch {
+        return ''; // Process gone, or not ours to inspect
+      }
+    };
+
+    // The kernel name is exact for names shorter than its limit
+    const comm = (await read('comm')).trim().toLowerCase();
+    if (comm.length < COMM_MAX && wanted.includes(comm)) return true;
+
+    // Full names: the executable, argv[0], and argv[1] for scripts run by an interpreter
+    const candidates = (await read('cmdline')).split('\0').slice(0, 2);
+    try {
+      candidates.push((await readlink(`/proc/${pid}/exe`)).replace(/ \(deleted\)$/, ''));
+    } catch {
+      // Not readable for processes of other users
+    }
+    return candidates.some((c) => c !== '' && wanted.includes(basename(c).toLowerCase()));
   }
 
   /** Directories holding .desktop files, in order of precedence (XDG Base Directory spec) */
@@ -354,20 +415,13 @@ try {
     let bestScore = 0;
 
     for (const dir of this.applicationDirs()) {
-      let files: string[];
-      try {
-        files = (await readdir(dir)).filter((f) => f.endsWith('.desktop')).sort();
-      } catch {
-        continue; // Directory does not exist
-      }
-      for (const file of files) {
-        const id = file.slice(0, -'.desktop'.length);
+      for (const { id, path } of await this.listDesktopFiles(dir)) {
         // An entry in an earlier directory overrides one with the same ID later on
         if (seen.has(id)) continue;
         seen.add(id);
         let entry: DesktopEntry | null;
         try {
-          entry = parseDesktopEntry(id, await readFile(join(dir, file), 'utf8'));
+          entry = parseDesktopEntry(id, await readFile(path, 'utf8'));
         } catch {
           continue; // Unreadable file or dangling symlink
         }
@@ -379,6 +433,40 @@ try {
       }
     }
     return best;
+  }
+
+  /**
+   * The .desktop files of an applications directory with their desktop file IDs, direct
+   * children first. An entry in a subdirectory gets its path joined with "-" as its ID:
+   * kde4/mintreport.desktop is "kde4-mintreport", which is also what gtk-launch expects.
+   */
+  private async listDesktopFiles(
+    dir: string,
+    prefix = '',
+    depth = 0,
+  ): Promise<Array<{ id: string; path: string }>> {
+    let entries;
+    try {
+      entries = await readdir(dir, { withFileTypes: true });
+    } catch {
+      return []; // Directory does not exist
+    }
+    entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+
+    const files: Array<{ id: string; path: string }> = [];
+    for (const entry of entries) {
+      if (!entry.isDirectory() && entry.name.endsWith('.desktop')) {
+        files.push({ id: prefix + entry.name.slice(0, -'.desktop'.length), path: join(dir, entry.name) });
+      }
+    }
+    if (depth < MAX_DESKTOP_DIR_DEPTH) {
+      for (const entry of entries) {
+        if (entry.isDirectory()) {
+          files.push(...await this.listDesktopFiles(join(dir, entry.name), `${prefix}${entry.name}-`, depth + 1));
+        }
+      }
+    }
+    return files;
   }
 
   /**

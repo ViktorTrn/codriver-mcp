@@ -401,12 +401,14 @@ if ($proc) {
     assertX11();
     try {
       const [windows, activeId] = await Promise.all([listX11Windows(), this.activeWindowIdLinux()]);
-      return await Promise.all(
-        windows.map(async (win) => {
+      const listed = await Promise.all(
+        windows.map(async (win): Promise<WindowInfo | null> => {
           const [bounds, processName] = await Promise.all([
             this.visibleBoundsLinux(win.id),
             this.processNameLinux(win.pid, win.wmClass),
           ]);
+          // Closed since wmctrl listed it: leave it out instead of failing the whole listing
+          if (!bounds) return null;
           return {
             id: win.id,
             processName,
@@ -420,6 +422,7 @@ if ($proc) {
           };
         }),
       );
+      return listed.filter((win): win is WindowInfo => win !== null);
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
       throw new Error(`Failed to list windows: ${msg}`);
@@ -443,15 +446,25 @@ if ($proc) {
    * Bounds of the window as the user sees it, in desktop coordinates:
    * the client area plus the window manager frame (_NET_FRAME_EXTENTS), minus the invisible
    * shadow margin of client-side decorated GTK windows (_GTK_FRAME_EXTENTS).
+   * Returns null if the window no longer exists.
    */
   private async visibleBoundsLinux(
     id: number,
-  ): Promise<{ x: number; y: number; width: number; height: number; viewable: boolean }> {
+  ): Promise<{ x: number; y: number; width: number; height: number; viewable: boolean } | null> {
     const idArg = windowIdArg(id);
-    const [info, props] = await Promise.all([
-      runTool('xwininfo', ['-id', idArg]),
-      runTool('xprop', ['-id', idArg, '_NET_FRAME_EXTENTS', '_GTK_FRAME_EXTENTS']),
-    ]);
+    let info: { stdout: string };
+    let props: { stdout: string };
+    try {
+      [info, props] = await Promise.all([
+        runTool('xwininfo', ['-id', idArg]),
+        runTool('xprop', ['-id', idArg, '_NET_FRAME_EXTENTS', '_GTK_FRAME_EXTENTS']),
+      ]);
+    } catch (error) {
+      // Both tools exit 1 with an X error (BadWindow) for an ID that is gone;
+      // a missing tool or a timeout carries no exit code and must still surface
+      if (typeof exitCode(error) === 'number') return null;
+      throw error;
+    }
     const client = parseXwininfo(info.stdout);
     if (!client) throw new Error(`Could not read geometry of window ${idArg}`);
 

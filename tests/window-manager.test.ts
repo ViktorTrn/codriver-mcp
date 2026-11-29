@@ -347,6 +347,26 @@ describe('WindowManager', () => {
         expect(windows.map((w) => w.isVisible)).toEqual([true, false, true]);
       });
 
+      it('should leave out a window that closed while the list was being built', async () => {
+        // xwininfo and xprop exit 1 with an X error for an ID that no longer exists
+        const gone = exitError(1, 'X Error of failed request:  BadWindow (invalid Window parameter)');
+        mockDesktop({
+          xwininfo: (args) => (args[1] === '0x4a00003' ? gone : GEOMETRY[args[1]!]!.info),
+          xprop: (args) => (args[1] === '0x4a00003' ? gone : GEOMETRY[args[1]!]!.props),
+        });
+
+        const windows = await wm.listWindows();
+
+        expect(windows.map((w) => w.title)).toEqual(['xfce4-panel', 'Claude']);
+      });
+
+      it('should still fail when geometry cannot be read for another reason', async () => {
+        // A timeout kills the tool: no exit code
+        mockDesktop({ xwininfo: exitError(null as never) });
+
+        await expect(wm.listWindows()).rejects.toThrow('Failed to list windows');
+      });
+
       it('should return an empty array when there are no windows', async () => {
         mockDesktop({ wmctrl: '' });
 
