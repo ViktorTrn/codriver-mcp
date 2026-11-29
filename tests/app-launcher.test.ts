@@ -2,7 +2,7 @@ import { describe, it, expect, vi, beforeAll, beforeEach, afterAll, afterEach } 
 import { EventEmitter } from 'node:events';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 
 // Mock child_process
 vi.mock('node:child_process', () => ({
@@ -299,7 +299,7 @@ describe('AppLauncher', () => {
     beforeEach(() => {
       stubLinux('x11', { kill });
       process.env.XDG_DATA_HOME = join(dataDir, 'home');
-      process.env.XDG_DATA_DIRS = `${join(dataDir, 'system')}:${join(dataDir, 'missing')}`;
+      process.env.XDG_DATA_DIRS = [join(dataDir, 'system'), join(dataDir, 'missing')].join(delimiter);
       mockSpawnOutcome();
     });
 

@@ -8,7 +8,7 @@
 import { execFile, spawn } from 'node:child_process';
 import { readdir, readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { basename, join } from 'node:path';
+import { basename, delimiter, join } from 'node:path';
 import { promisify } from 'node:util';
 import { PS_FLAGS, PS_UTF8_OUTPUT, escapePowerShell } from './powershell.js';
 import { assertX11, exitCode, listX11Windows, missingToolError, runTool, windowIdArg } from './linux.js';
@@ -341,7 +341,9 @@ try {
   private applicationDirs(): string[] {
     const env = process.env;
     const dataHome = env.XDG_DATA_HOME || join(homedir(), '.local', 'share');
-    const dataDirs = (env.XDG_DATA_DIRS || '/usr/local/share:/usr/share').split(':').filter(Boolean);
+    // A PATH-like list: ":" on Linux. path.delimiter keeps the tests working on a Windows host,
+    // where the temporary directories they use contain a drive letter colon
+    const dataDirs = (env.XDG_DATA_DIRS || '/usr/local/share:/usr/share').split(delimiter).filter(Boolean);
     return [dataHome, ...dataDirs].map((dir) => join(dir, 'applications'));
   }
 
