@@ -18,7 +18,7 @@ export function createServer(): McpServer {
   const server = new McpServer(
     {
       name: 'codriver-mcp',
-      version: '0.5.0',
+      version: '0.6.0',
     },
     {
       capabilities: {
