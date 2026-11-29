@@ -114,7 +114,7 @@ export function createServer(): McpServer {
           .optional()
           .describe(
             'Display ID from desktop_displays. If set, x/y are relative to that display, ' +
-            'i.e. pixel positions in an unscaled desktop_screenshot of it. Windows only.'
+            'i.e. pixel positions in an unscaled desktop_screenshot of it. Windows and Linux only.'
           ),
       },
       annotations: {
@@ -283,7 +283,7 @@ export function createServer(): McpServer {
           .optional()
           .describe(
             'Display ID from desktop_displays. If set, x/y are relative to that display, ' +
-            'i.e. pixel positions in an unscaled desktop_screenshot of it. Windows only.'
+            'i.e. pixel positions in an unscaled desktop_screenshot of it. Windows and Linux only.'
           ),
       },
     },
@@ -336,7 +336,8 @@ export function createServer(): McpServer {
         const text = windows
           .map(
             (w) =>
-              `[${w.isFocused ? '*' : ' '}] ${w.title} (${w.processName}) - ${w.width}x${w.height} at (${w.x},${w.y})`
+              `[${w.isFocused ? '*' : ' '}] ${w.title} (${w.processName}) - ${w.width}x${w.height} at (${w.x},${w.y})` +
+              (w.isVisible === false ? ' [hidden]' : '')
           )
           .join('\n');
         return {
@@ -509,7 +510,7 @@ export function createServer(): McpServer {
           .optional()
           .describe(
             'Display ID from desktop_displays. If set, startX/startY and endX/endY are relative to that display ' +
-            '(pixel positions in an unscaled desktop_screenshot of it); refs stay in desktop coordinates. Windows only.'
+            '(pixel positions in an unscaled desktop_screenshot of it); refs stay in desktop coordinates. Windows and Linux only.'
           ),
       },
       annotations: {
@@ -579,7 +580,12 @@ export function createServer(): McpServer {
         action: z
           .enum(['launch', 'quit', 'is_running'])
           .describe('"launch" to open app, "quit" to close, "is_running" to check status'),
-        appName: z.string().describe('Application name (e.g. "Safari", "Finder", "Visual Studio Code")'),
+        appName: z
+          .string()
+          .describe(
+            'Application name (e.g. "Safari", "Finder", "Visual Studio Code"). ' +
+            'On Linux: name from the application menu, desktop file ID or executable (e.g. "Firefox", "xed").'
+          ),
       },
       annotations: {
         destructiveHint: true,

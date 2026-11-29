@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { EventEmitter } from 'node:events';
 
 // Mock @jitsi/robotjs - factory must be self-contained (hoisted)
 vi.mock('@jitsi/robotjs', () => {
@@ -25,13 +26,35 @@ vi.mock('node:child_process', () => ({
     }
     return undefined as never;
   }),
+  // Linux types text through xdotool, fed via stdin
+  spawn: vi.fn(),
 }));
 
 import robot from '@jitsi/robotjs';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { InputController } from '../src/modules/input-controller.js';
+import { stubLinux } from './helpers/linux.js';
 
 const mockExecFile = vi.mocked(execFile);
+const mockSpawn = vi.mocked(spawn);
+
+/** Fake process started via spawn: records its stdin and ends with the given outcome */
+function mockSpawnOutcome(outcome: { code?: number; stderr?: string; error?: Error } = {}) {
+  const stdin = { on: vi.fn(), end: vi.fn() };
+  mockSpawn.mockImplementation((() => {
+    const child = Object.assign(new EventEmitter(), { stdin, stderr: new EventEmitter() });
+    queueMicrotask(() => {
+      if (outcome.error) {
+        child.emit('error', outcome.error);
+        return;
+      }
+      if (outcome.stderr) child.stderr.emit('data', Buffer.from(outcome.stderr));
+      child.emit('close', outcome.code ?? 0, null);
+    });
+    return child;
+  }) as never);
+  return stdin;
+}
 
 describe('InputController', () => {
   let controller: InputController;
@@ -81,6 +104,14 @@ describe('InputController', () => {
   });
 
   describe('type', () => {
+    beforeEach(() => {
+      vi.stubGlobal('process', { ...process, platform: 'win32' });
+    });
+
+    afterEach(() => {
+      vi.unstubAllGlobals();
+    });
+
     it('should type text at once', async () => {
       await controller.type({ text: 'Hello World' });
 
@@ -97,6 +128,14 @@ describe('InputController', () => {
   });
 
   describe('key', () => {
+    beforeEach(() => {
+      vi.stubGlobal('process', { ...process, platform: 'win32' });
+    });
+
+    afterEach(() => {
+      vi.unstubAllGlobals();
+    });
+
     it('should press a single key', async () => {
       await controller.key({ key: 'enter' });
 
@@ -300,6 +339,187 @@ describe('InputController', () => {
       expect(robot.mouseToggle).toHaveBeenCalledWith('down');
       expect(robot.dragMouse).toHaveBeenCalledWith(300, 400);
       expect(robot.mouseToggle).toHaveBeenCalledWith('up');
+    });
+  });
+
+  describe('Linux (X11 - robotjs)', () => {
+    beforeEach(() => {
+      stubLinux();
+    });
+
+    afterEach(() => {
+      vi.unstubAllGlobals();
+    });
+
+    describe('click', () => {
+      it('should click via robotjs without spawning a process', async () => {
+        await controller.click({ coordinate: [100, 200] });
+
+        expect(robot.moveMouse).toHaveBeenCalledWith(100, 200);
+        expect(robot.mouseClick).toHaveBeenCalledWith('left');
+        expect(mockExecFile).not.toHaveBeenCalled();
+      });
+
+      it('should handle right-click and double-click', async () => {
+        await controller.click({ coordinate: [50, 75], button: 'right' });
+        expect(robot.mouseClick).toHaveBeenCalledWith('right');
+
+        await controller.click({ coordinate: [300, 400], doubleClick: true });
+        expect(robot.mouseClick).toHaveBeenCalledWith('left', true);
+      });
+    });
+
+    describe('type', () => {
+      it('should type text via xdotool, which honours the keyboard layout', async () => {
+        const stdin = mockSpawnOutcome();
+
+        await controller.type({ text: 'Größe: mail@example.com' });
+
+        expect(mockSpawn).toHaveBeenCalledWith(
+          'xdotool',
+          ['type', '--delay', '12', '--file', '-'],
+          expect.objectContaining({ stdio: ['pipe', 'ignore', 'pipe'] })
+        );
+        // robotjs would type "@" as "q" on a German layout and drop the umlauts
+        expect(robot.typeString).not.toHaveBeenCalled();
+        expect(stdin.end).toHaveBeenCalledWith('Größe: mail@example.com');
+      });
+
+      it('should pass the text on stdin, never as an argument', async () => {
+        mockSpawnOutcome();
+
+        await controller.type({ text: '--window 1 s3cret' });
+
+        const args = mockSpawn.mock.calls[0]![1] as string[];
+        expect(args.join(' ')).not.toContain('s3cret');
+      });
+
+      it('should type slowly with a longer delay between keys', async () => {
+        mockSpawnOutcome();
+
+        await controller.type({ text: 'Hi', slowly: true });
+
+        expect(mockSpawn.mock.calls[0]![1]).toEqual(['type', '--delay', '50', '--file', '-']);
+      });
+
+      it('should give long texts enough time to be typed', async () => {
+        mockSpawnOutcome();
+
+        await controller.type({ text: 'x'.repeat(2000) });
+
+        const options = mockSpawn.mock.calls[0]![2] as { timeout: number };
+        // 2000 characters at 12ms each take 24s
+        expect(options.timeout).toBeGreaterThan(24000);
+      });
+
+      it('should not start xdotool for empty text', async () => {
+        await controller.type({ text: '' });
+
+        expect(mockSpawn).not.toHaveBeenCalled();
+      });
+
+      it('should report xdotool failures', async () => {
+        mockSpawnOutcome({ code: 1, stderr: "Error: Can't open display: (null)\n" });
+
+        await expect(controller.type({ text: 'x' })).rejects.toThrow("Can't open display");
+      });
+
+      it('should say how to install a missing xdotool', async () => {
+        mockSpawnOutcome({ error: Object.assign(new Error('spawn xdotool ENOENT'), { code: 'ENOENT' }) });
+
+        await expect(controller.type({ text: 'x' })).rejects.toThrow('sudo apt install xdotool');
+      });
+    });
+
+    describe('key', () => {
+      it('should press key combinations via robotjs', async () => {
+        await controller.key({ key: 'ctrl+shift+s' });
+
+        expect(robot.keyTap).toHaveBeenCalledWith('s', ['control', 'shift']);
+      });
+    });
+
+    describe('scroll', () => {
+      it('should scroll vertically like on Windows', async () => {
+        await controller.scroll({ coordinate: [500, 500], direction: 'down', amount: 3 });
+        expect(robot.moveMouse).toHaveBeenCalledWith(500, 500);
+        expect(robot.scrollMouse).toHaveBeenCalledWith(0, -3);
+
+        await controller.scroll({ coordinate: [500, 500], direction: 'up', amount: 5 });
+        expect(robot.scrollMouse).toHaveBeenCalledWith(0, 5);
+      });
+
+      it('should invert the horizontal axis: robotjs sends wheel-left for positive x on X11', async () => {
+        await controller.scroll({ coordinate: [0, 0], direction: 'left', amount: 2 });
+        expect(robot.scrollMouse).toHaveBeenLastCalledWith(2, 0);
+
+        await controller.scroll({ coordinate: [0, 0], direction: 'right', amount: 4 });
+        expect(robot.scrollMouse).toHaveBeenLastCalledWith(-4, 0);
+      });
+    });
+
+    describe('drag', () => {
+      it('should press at the start and release at the end', async () => {
+        await controller.drag({ startCoordinate: [100, 200], endCoordinate: [300, 400] });
+
+        expect(robot.moveMouse).toHaveBeenCalledWith(100, 200);
+        expect(vi.mocked(robot.mouseToggle).mock.calls).toEqual([['down'], ['up']]);
+        expect(robot.dragMouse).toHaveBeenLastCalledWith(300, 400);
+      });
+
+      it('should move in steps so toolkits notice the drag', async () => {
+        await controller.drag({ startCoordinate: [0, 0], endCoordinate: [200, 100] });
+
+        const moves = vi.mocked(robot.dragMouse).mock.calls;
+        expect(moves).toHaveLength(20);
+        expect(moves[0]).toEqual([10, 5]);
+        expect(moves[9]).toEqual([100, 50]);
+        // Button goes down before the first move and up after the last
+        const [down, up] = vi.mocked(robot.mouseToggle).mock.invocationCallOrder;
+        const order = vi.mocked(robot.dragMouse).mock.invocationCallOrder;
+        expect(down).toBeLessThan(order[0]!);
+        expect(up).toBeGreaterThan(order.at(-1)!);
+      });
+
+      it('should release the button even if moving fails', async () => {
+        vi.mocked(robot.dragMouse).mockImplementationOnce(() => {
+          throw new Error('X connection lost');
+        });
+
+        await expect(
+          controller.drag({ startCoordinate: [0, 0], endCoordinate: [200, 100] })
+        ).rejects.toThrow('X connection lost');
+        expect(robot.mouseToggle).toHaveBeenLastCalledWith('up');
+      });
+    });
+
+    describe('Wayland', () => {
+      beforeEach(() => {
+        stubLinux('wayland');
+      });
+
+      it('should reject every kind of input without touching robotjs', async () => {
+        const wayland = 'does not support Wayland';
+
+        await expect(controller.click({ coordinate: [1, 1] })).rejects.toThrow(wayland);
+        await expect(controller.type({ text: 'x' })).rejects.toThrow(wayland);
+        await expect(controller.key({ key: 'enter' })).rejects.toThrow(wayland);
+        await expect(controller.scroll({ coordinate: [1, 1], direction: 'down' })).rejects.toThrow(wayland);
+        await expect(
+          controller.drag({ startCoordinate: [1, 1], endCoordinate: [2, 2] })
+        ).rejects.toThrow(wayland);
+
+        for (const fn of [robot.moveMouse, robot.mouseClick, robot.mouseToggle, robot.typeString, robot.keyTap, robot.scrollMouse]) {
+          expect(fn).not.toHaveBeenCalled();
+        }
+        expect(mockSpawn).not.toHaveBeenCalled();
+      });
+    });
+
+    it('should reject input when there is no display at all', async () => {
+      stubLinux('none');
+
+      await expect(controller.click({ coordinate: [1, 1] })).rejects.toThrow('DISPLAY is not set');
     });
   });
 });

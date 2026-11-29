@@ -3,6 +3,8 @@
  * Handles desktop and window screenshots using screenshot-desktop (macOS) + sharp.
  * On Windows, captures via PowerShell + GDI instead: screenshot-desktop's screenCapture bat
  * is quarantined by antivirus software (ThreatDown/Malwarebytes: RiskWare.ScreenCapture).
+ * On Linux (X11), screenshot-desktop captures through ImageMagick's `import` and lists the
+ * outputs with xrandr.
  */
 
 import screenshot from 'screenshot-desktop';
@@ -13,6 +15,7 @@ import { tmpdir } from 'node:os';
 import { execFile } from 'node:child_process';
 import { windowManager } from './window-manager.js';
 import { PS_FLAGS, PS_UTF8_OUTPUT, escapePowerShell } from './powershell.js';
+import { assertX11 } from './linux.js';
 import type { ScreenshotOptions, ScreenshotResult, DisplayInfo, Region, Coordinate } from '../types/index.js';
 
 /**
@@ -164,7 +167,8 @@ async function captureWindows(imgPath: string, deviceName?: string): Promise<voi
 }
 
 /** Monitor in virtual desktop coordinates (physical pixels) */
-interface WindowsMonitor {
+interface Monitor {
+  /** Device name on Windows (`\\.\DISPLAY1`), xrandr output name on Linux (`eDP-1`) */
   name: string;
   x: number;
   y: number;
@@ -175,7 +179,7 @@ interface WindowsMonitor {
 /**
  * List monitors on Windows. Output lines: `\\.\DISPLAY1;top;right;bottom;left;dpiScale`.
  */
-async function listWindowsMonitors(): Promise<WindowsMonitor[]> {
+async function listWindowsMonitors(): Promise<Monitor[]> {
   const stdout = await runScreenScript('Write-Output ([CoDriverScreen]::List())');
   return stdout
     .split(/\r?\n/)
@@ -188,6 +192,45 @@ async function listWindowsMonitors(): Promise<WindowsMonitor[]> {
       width: Number(right) - Number(left),
       height: Number(bottom) - Number(top),
     }));
+}
+
+/**
+ * List monitors on Linux via screenshot-desktop (xrandr). The name is what its screen option expects.
+ */
+async function listLinuxMonitors(): Promise<Monitor[]> {
+  assertX11();
+  try {
+    const displays = await screenshot.listDisplays();
+    return displays.map((d) => ({
+      name: String(d.id),
+      x: d.offsetX ?? 0,
+      y: d.offsetY ?? 0,
+      width: d.width ?? 0,
+      height: d.height ?? 0,
+    }));
+  } catch (error) {
+    throw new Error(`Failed to list displays: ${describeLinuxCaptureError(error)}`);
+  }
+}
+
+/** Monitors of the current platform, or null where their bounds are unknown (macOS) */
+async function listMonitors(): Promise<Monitor[] | null> {
+  if (process.platform === 'win32') return listWindowsMonitors();
+  if (process.platform === 'linux') return listLinuxMonitors();
+  return null;
+}
+
+/** Name the missing package when xrandr or ImageMagick's import is not installed */
+function describeLinuxCaptureError(error: unknown): string {
+  const err = error as { code?: unknown; path?: unknown } | null;
+  if (err?.code === 'ENOENT' && err.path === 'import') {
+    return 'ImageMagick is not installed. Install it with: sudo apt install imagemagick';
+  }
+  // screenshot-desktop runs xrandr through a shell, which reports a missing command as exit code 127
+  if (err?.code === 127) {
+    return 'xrandr is not installed. Install it with: sudo apt install x11-xserver-utils';
+  }
+  return error instanceof Error ? error.message : String(error);
 }
 
 /** Intersection of two rectangles, or null if they do not overlap */
@@ -218,7 +261,7 @@ export class ScreenCapture {
       let deviceName: string | undefined;
       if (windowTitle != null) {
         // Capture the monitor holding (most of) the window, then crop to the window
-        const { monitor, crop } = await this.locateWindowWindows(windowTitle);
+        const { monitor, crop } = await this.locateWindow(windowTitle, listWindowsMonitors);
         deviceName = monitor.name;
         region = region
           ? [crop[0] + region[0], crop[1] + region[1], region[2], region[3]]
@@ -236,10 +279,33 @@ export class ScreenCapture {
       await captureWindows(imgPath, deviceName);
       buffer = readFileSync(imgPath);
       unlinkSync(imgPath);
+    } else if (process.platform === 'linux') {
+      assertX11();
+      // Without screen or windowTitle screenshot-desktop captures the primary output
+      let output: string | undefined;
+      if (windowTitle != null) {
+        const { monitor, crop } = await this.locateWindow(windowTitle, listLinuxMonitors);
+        output = monitor.name;
+        region = region
+          ? [crop[0] + region[0], crop[1] + region[1], region[2], region[3]]
+          : crop;
+      } else if (screenId != null) {
+        const monitor = (await listLinuxMonitors())[screenId];
+        if (!monitor) {
+          throw new Error(`Display ${screenId} not found. Use desktop_displays to list available monitors.`);
+        }
+        output = monitor.name;
+      }
+
+      try {
+        buffer = await screenshot({ format: 'png', ...(output != null ? { screen: output } : {}) });
+      } catch (error) {
+        throw new Error(`Failed to capture screen: ${describeLinuxCaptureError(error)}`);
+      }
     } else {
       const captureOpts: { format: 'png'; screen?: number } = { format: 'png' };
       if (screenId != null) captureOpts.screen = screenId;
-      buffer = await screenshot(captureOpts) as Buffer;
+      buffer = await screenshot(captureOpts);
     }
 
     let image = sharp(buffer);
@@ -287,11 +353,11 @@ export class ScreenCapture {
 
   /**
    * List all available displays/monitors.
-   * On Windows the id is the index to pass as desktop_screenshot's screen parameter.
+   * On Windows and Linux the id is the index to pass as desktop_screenshot's screen parameter.
    */
   async listDisplays(): Promise<DisplayInfo[]> {
-    if (process.platform === 'win32') {
-      const monitors = await listWindowsMonitors();
+    const monitors = await listMonitors();
+    if (monitors) {
       return monitors.map((m, index) => ({
         id: index,
         name: m.name,
@@ -302,7 +368,7 @@ export class ScreenCapture {
       }));
     }
     const displays = await screenshot.listDisplays();
-    return displays.map((d) => ({ id: d.id, name: d.name }));
+    return displays.map((d) => ({ id: Number(d.id), name: d.name }));
   }
 
   /**
@@ -311,10 +377,11 @@ export class ScreenCapture {
    * Rejects points outside the display so a wrong guess never lands on a neighbouring monitor.
    */
   async toDesktopCoordinate(screenId: number, [x, y]: Coordinate): Promise<Coordinate> {
-    if (process.platform !== 'win32') {
-      throw new Error('Screen-relative coordinates are only supported on Windows.');
+    const monitors = await listMonitors();
+    if (!monitors) {
+      throw new Error('Screen-relative coordinates are only supported on Windows and Linux.');
     }
-    const monitor = (await listWindowsMonitors())[screenId];
+    const monitor = monitors[screenId];
     if (!monitor) {
       throw new Error(`Display ${screenId} not found. Use desktop_displays to list available monitors.`);
     }
@@ -330,9 +397,10 @@ export class ScreenCapture {
    * Find a window by title (case-insensitive substring) and the monitor showing most of it.
    * Returns the crop region relative to that monitor's top-left corner.
    */
-  private async locateWindowWindows(
+  private async locateWindow(
     windowTitle: string,
-  ): Promise<{ monitor: WindowsMonitor; crop: Region }> {
+    getMonitors: () => Promise<Monitor[]>,
+  ): Promise<{ monitor: Monitor; crop: Region }> {
     const needle = windowTitle.toLowerCase();
     const matches = (await windowManager.listWindows())
       .filter((w) => w.title.toLowerCase().includes(needle));
@@ -340,10 +408,12 @@ export class ScreenCapture {
       throw new Error(`Window with title containing "${windowTitle}" not found`);
     }
 
-    const monitors = await listWindowsMonitors();
+    const monitors = await getMonitors();
     for (const win of matches) {
+      // X11 keeps the geometry of minimized windows, so they have to be skipped explicitly
+      if (win.isVisible === false) continue;
       // Pick the monitor with the largest overlap; minimized windows (-32000) overlap none
-      let best: { monitor: WindowsMonitor; area: { x: number; y: number; width: number; height: number } } | null = null;
+      let best: { monitor: Monitor; area: { x: number; y: number; width: number; height: number } } | null = null;
       for (const monitor of monitors) {
         const area = intersect(win, monitor);
         if (area && (!best || area.width * area.height > best.area.width * best.area.height)) {
@@ -358,7 +428,9 @@ export class ScreenCapture {
         };
       }
     }
-    throw new Error(`Window "${matches[0]!.title}" is not visible on any display (minimized?)`);
+    throw new Error(
+      `Window "${matches[0]!.title}" is not visible on any display (minimized or on another workspace?)`
+    );
   }
 }
 
