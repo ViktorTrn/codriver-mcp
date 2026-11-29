@@ -15,6 +15,11 @@ vi.mock('../src/modules/input-controller.js', () => ({
   inputController: { click: vi.fn(), scroll: vi.fn(), drag: vi.fn() },
 }));
 
+// The input tools look up the active window afterwards; keep that off the host's desktop
+vi.mock('../src/modules/window-manager.js', () => ({
+  windowManager: { getActiveWindow: vi.fn(async () => null) },
+}));
+
 vi.mock('../src/modules/accessibility.js', () => ({
   accessibilityReader: {
     getElementCenter: vi.fn(() => [500, 600]),

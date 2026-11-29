@@ -11,7 +11,7 @@ import { readFile } from 'node:fs/promises';
 import { promisify } from 'node:util';
 import { PS_FLAGS, PS_UTF8_OUTPUT, escapePowerShell } from './powershell.js';
 import { assertX11, exitCode, listX11Windows, runTool, windowIdArg } from './linux.js';
-import type { WindowInfo } from '../types/index.js';
+import type { ActiveWindow, WindowInfo } from '../types/index.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -70,6 +70,20 @@ export class WindowManager {
     if (process.platform === 'win32') return this.focusWindowWindows(String(titleOrId));
     if (process.platform === 'linux') return this.focusWindowLinux(titleOrId);
     throw new Error(`Window focus not implemented for ${process.platform}.`);
+  }
+
+  /**
+   * The window that receives keyboard input, or null if none is active.
+   * Cheap on Linux (two xdotool calls); macOS and Windows list all windows to find it.
+   */
+  async getActiveWindow(): Promise<ActiveWindow | null> {
+    if (process.platform === 'linux') {
+      assertX11();
+      const id = await this.activeWindowIdLinux();
+      return id === null ? null : { id, title: await this.windowTitleLinux(id) };
+    }
+    const focused = (await this.listWindows()).find((win) => win.isFocused);
+    return focused ? { id: focused.id, title: focused.title } : null;
   }
 
   // --- macOS Implementation ---
@@ -438,6 +452,17 @@ if ($proc) {
     } catch (error) {
       // xdotool exits 1 when no window is active; a missing binary must still surface
       if (typeof exitCode(error) === 'number') return null;
+      throw error;
+    }
+  }
+
+  /** Title of a window, or '' if it has none or was closed in the meantime */
+  private async windowTitleLinux(id: number): Promise<string> {
+    try {
+      const { stdout } = await runTool('xdotool', ['getwindowname', String(id)]);
+      return stdout.replace(/\r?\n$/, '');
+    } catch (error) {
+      if (typeof exitCode(error) === 'number') return '';
       throw error;
     }
   }

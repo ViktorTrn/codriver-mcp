@@ -28,6 +28,12 @@ export interface WindowInfo {
   isVisible?: boolean;
 }
 
+/** The window that currently receives keyboard input */
+export interface ActiveWindow {
+  id: number;
+  title: string;
+}
+
 /** Screenshot options */
 export interface ScreenshotOptions {
   windowTitle?: string;
