@@ -21,6 +21,9 @@ const KEY_MAP: Record<string, string> = {
   cmd: 'command',
   win: 'command',
   meta: 'command',
+  super: 'command',
+  control: 'control',
+  command: 'command',
   alt: 'alt',
   shift: 'shift',
 
@@ -57,17 +60,41 @@ const KEY_MAP: Record<string, string> = {
   insert: 'insert',
   capslock: 'capslock',
   numlock: 'numlock',
+  // "+" separates the parts of a combination, so the key itself needs a name
+  plus: '+',
 };
 
 // Modifier keys that robotjs treats as modifiers in keyTap
 const MODIFIER_KEYS = new Set(['control', 'command', 'alt', 'shift']);
 
+// Key names robotjs understands as they are, beyond the aliases in KEY_MAP
+const NATIVE_KEYS = new Set([
+  'right_shift',
+  'f13', 'f14', 'f15', 'f16', 'f17', 'f18', 'f19', 'f20', 'f21', 'f22', 'f23', 'f24',
+  'audio_mute', 'audio_vol_down', 'audio_vol_up',
+  'audio_play', 'audio_stop', 'audio_pause', 'audio_prev', 'audio_next',
+  'numpad_0', 'numpad_1', 'numpad_2', 'numpad_3', 'numpad_4',
+  'numpad_5', 'numpad_6', 'numpad_7', 'numpad_8', 'numpad_9',
+]);
+
 /**
  * Resolve a user-friendly key name to robotjs key name.
+ * Unknown names are rejected: passing them on would drop them silently, and "super+v"
+ * would arrive as a bare "v".
  */
-function resolveKey(name: string): string {
+function resolveKey(name: string, combination: string): string {
   const lower = name.toLowerCase().trim();
-  return KEY_MAP[lower] ?? lower;
+  const mapped = KEY_MAP[lower];
+  if (mapped) return mapped;
+  // A single character (letter, digit, punctuation) is a key of its own
+  if ([...lower].length === 1 || NATIVE_KEYS.has(lower)) return lower;
+  throw new Error(
+    lower
+      ? `Unknown key "${name.trim()}" in "${combination}". Use a single character, a named key ` +
+        '(enter, tab, escape, space, backspace, delete, up, down, left, right, home, end, pageup, ' +
+        'pagedown, f1-f24, insert, printscreen, plus) or a modifier (ctrl, alt, shift, super/win/cmd/meta).'
+      : `Empty key in "${combination}". Write the plus key as "plus", e.g. "ctrl+plus".`,
+  );
 }
 
 /**
@@ -128,13 +155,15 @@ export class InputController {
     const { key, repeat = 1 } = options;
     ensureInputSupported();
 
-    const parts = key.split('+').map((p) => resolveKey(p));
+    const parts = key.split('+').map((p) => resolveKey(p, key));
     const modifiers: string[] = [];
     let mainKey = '';
 
     for (const part of parts) {
       if (MODIFIER_KEYS.has(part)) {
         modifiers.push(part);
+      } else if (mainKey) {
+        throw new Error(`"${key}" names more than one non-modifier key ("${mainKey}" and "${part}").`);
       } else {
         mainKey = part;
       }
