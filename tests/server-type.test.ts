@@ -196,3 +196,47 @@ describe('desktop_type active window check', () => {
     });
   });
 });
+
+describe('activity indicator', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.stubGlobal('process', { ...process, platform: 'win32' });
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  /** Server with an indicator that records what it is told */
+  async function connectWithIndicator() {
+    const events: string[] = [];
+    const indicator = { begin: () => events.push('begin'), end: () => events.push('end') };
+    const client = new Client({ name: 'test', version: '1.0.0' });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await createServer({ indicator }).connect(serverTransport);
+    await client.connect(clientTransport);
+    clients.push(client);
+    return { client, events };
+  }
+
+  it('should frame a tool call with begin and end', async () => {
+    const { client, events } = await connectWithIndicator();
+    vi.mocked(inputController.key).mockImplementation(async () => {
+      events.push('key');
+    });
+
+    await client.callTool({ name: 'desktop_key', arguments: { key: 'enter' } });
+
+    expect(events).toEqual(['begin', 'key', 'end']);
+  });
+
+  it('should end the activity when the tool fails', async () => {
+    const { client, events } = await connectWithIndicator();
+    vi.mocked(inputController.key).mockRejectedValue(new Error('Unknown key "hyper"'));
+
+    const result = await client.callTool({ name: 'desktop_key', arguments: { key: 'hyper+v' } });
+
+    expect(result.isError).toBe(true);
+    expect(events).toEqual(['begin', 'end']);
+  });
+});

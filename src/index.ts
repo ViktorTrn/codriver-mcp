@@ -15,6 +15,7 @@
 
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { createServer } from './server.js';
+import { createActivityIndicator } from './modules/activity-indicator.js';
 import { startHttpTransport } from './transport/streamable-http.js';
 
 interface CliArgs {
@@ -92,7 +93,9 @@ Options:
   --help, -h          Show this help
 
 Environment Variables:
-  CODRIVER_API_KEY    API key for HTTP transport authentication
+  CODRIVER_API_KEY            API key for HTTP transport authentication
+  CODRIVER_INDICATOR          Set to "off" to disable the blue border shown while CoDriver works (Linux)
+  CODRIVER_INDICATOR_IDLE_MS  How long the border stays after the last tool call (default: 15000)
 
 Configuration in Claude Code (~/.claude/settings.json):
   {
@@ -124,8 +127,12 @@ Remote Configuration (HTTP transport):
     process.exit(0);
   }
 
+  // Border around the screen while tools are running (Linux), see activity-indicator.ts
+  const indicator = createActivityIndicator();
+  if (indicator) process.once('exit', () => indicator.dispose());
+
   // Create MCP server with all tools
-  const server = createServer();
+  const server = createServer({ indicator });
 
   if (args.http) {
     // HTTP/SSE transport for remote access

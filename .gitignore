@@ -43,3 +43,6 @@ temp/
 
 # OCR training data
 *.traineddata
+
+# Python bytecode of the helper scripts
+__pycache__/

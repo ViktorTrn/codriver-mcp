@@ -12,9 +12,15 @@ import { windowManager } from './modules/window-manager.js';
 import { accessibilityReader } from './modules/accessibility.js';
 import { appLauncher } from './modules/app-launcher.js';
 import { ocrEngine } from './modules/ocr-engine.js';
+import type { ActivityIndicator } from './modules/activity-indicator.js';
 import type { ActiveWindow, Coordinate } from './types/index.js';
 
-export function createServer(): McpServer {
+export interface ServerOptions {
+  /** Told about the start and end of every tool call, to show the user that CoDriver is working */
+  indicator?: Pick<ActivityIndicator, 'begin' | 'end'>;
+}
+
+export function createServer({ indicator }: ServerOptions = {}): McpServer {
   const server = new McpServer(
     {
       name: 'codriver-mcp',
@@ -26,6 +32,20 @@ export function createServer(): McpServer {
       },
     }
   );
+
+  if (indicator) {
+    // Wrap every tool registered below, whatever its signature
+    const register = server.registerTool.bind(server) as (...args: unknown[]) => unknown;
+    server.registerTool = ((name: string, config: unknown, handler: (...args: unknown[]) => unknown) =>
+      register(name, config, async (...args: unknown[]) => {
+        indicator.begin();
+        try {
+          return await handler(...args);
+        } finally {
+          indicator.end();
+        }
+      })) as typeof server.registerTool;
+  }
 
   // Active window after the previous input action: undefined = not known, null = none active.
   // desktop_type compares against it to notice focus that moved without CoDriver's doing.

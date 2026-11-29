@@ -85,6 +85,22 @@ If one of them is missing, the affected tool answers with the package to install
 injection, so every tool rejects a Wayland session with an error. Choose an X11 session at the
 login screen (e.g. "Cinnamon" instead of "Cinnamon on Wayland").
 
+#### Activity border
+
+While CoDriver is working, a bluish glow runs along the edges of the screen, so you can see
+that the desktop is in use and keep your hands off mouse and keyboard. It appears with the
+first tool call and stays until 15 seconds after the last one. Clicks pass through it, it never
+takes the focus, and it is visible in the screenshots CoDriver takes.
+
+The border needs `python3-gi` and `gir1.2-gtk-3.0` (both part of a standard Mint/Ubuntu desktop);
+without them, or without a compositor's transparency, CoDriver works as before (no border, or a
+thin solid one). Linux only for now.
+
+| Variable | Effect |
+|----------|--------|
+| `CODRIVER_INDICATOR=off` | Disable the border |
+| `CODRIVER_INDICATOR_IDLE_MS=5000` | Keep it for 5 seconds after the last tool call instead of 15 |
+
 Notes:
 
 - **Accessibility** works out of the box for GTK applications. Qt applications need

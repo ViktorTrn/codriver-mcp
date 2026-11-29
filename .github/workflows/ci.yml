@@ -29,7 +29,7 @@ jobs:
 
       - run: npm run build
 
-      # The AT-SPI helper is not covered by tsc; pyatspi itself is mocked away in the unit tests
+      # The Python helpers are not covered by tsc; pyatspi and GTK are mocked away in the unit tests
       - name: Check Python helper syntax
         if: runner.os == 'Linux'
-        run: python3 -m py_compile scripts/atspi_tree.py
+        run: python3 -m py_compile scripts/atspi_tree.py scripts/activity_overlay.py
