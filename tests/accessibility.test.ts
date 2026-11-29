@@ -7,6 +7,7 @@ vi.mock('node:child_process', () => ({
 
 import { execFile } from 'node:child_process';
 import { AccessibilityReader } from '../src/modules/accessibility.js';
+import { callsOf, exitError, mockCommands, stubLinux } from './helpers/linux.js';
 
 const mockExecFile = vi.mocked(execFile);
 
@@ -162,6 +163,83 @@ const sampleTreeWindows = [
         position: [0, 1050],
         size: [1920, 30],
         children: [],
+      },
+    ],
+  },
+];
+
+// AT-SPI tree as printed by scripts/atspi_tree.py for a GTK window (same shape, AT-SPI role names)
+const sampleTreeLinux = [
+  {
+    role: 'frame',
+    title: 'My App',
+    description: null,
+    value: null,
+    enabled: true,
+    position: [939, 402],
+    size: [661, 465],
+    children: [
+      {
+        role: 'filler',
+        title: null,
+        description: null,
+        value: null,
+        enabled: true,
+        position: [942, 426],
+        size: [655, 438],
+        children: [
+          {
+            role: 'push button',
+            title: 'Save',
+            description: 'Save document',
+            value: null,
+            enabled: true,
+            position: [950, 430],
+            size: [80, 28],
+            children: [],
+          },
+          {
+            role: 'check box',
+            title: 'Wrap lines',
+            description: null,
+            value: 'checked',
+            enabled: false,
+            position: [1040, 430],
+            size: [120, 28],
+            children: [],
+          },
+          {
+            role: 'entry',
+            title: 'Search',
+            description: null,
+            value: 'hello',
+            enabled: true,
+            position: [1170, 430],
+            size: [200, 28],
+            children: [],
+          },
+          {
+            role: 'label',
+            title: 'Ready',
+            description: null,
+            value: null,
+            enabled: true,
+            position: [942, 840],
+            size: [655, 24],
+            children: [],
+          },
+          {
+            // GTK page tabs have no position of their own
+            role: 'page tab',
+            title: 'Untitled 1',
+            description: null,
+            value: null,
+            enabled: true,
+            position: null,
+            size: null,
+            children: [],
+          },
+        ],
       },
     ],
   },
@@ -482,9 +560,177 @@ describe('AccessibilityReader', () => {
     });
   });
 
+  describe('Linux (AT-SPI)', () => {
+    /** python3 prints the tree, xdotool reports PID 4242 for the active window */
+    function mockHelper(tree: unknown = sampleTreeLinux) {
+      mockCommands(mockExecFile, {
+        python3: JSON.stringify(tree),
+        xdotool: '4242\n',
+      });
+    }
+
+    beforeEach(() => {
+      stubLinux();
+    });
+
+    afterEach(() => {
+      vi.unstubAllGlobals();
+    });
+
+    describe('readUI', () => {
+      it('should parse the helper output into a UIElement tree with refs', async () => {
+        mockHelper();
+
+        const elements = await reader.readUI({ windowTitle: 'My App' });
+
+        expect(elements).toHaveLength(1);
+        expect(elements[0].ref).toBe('ref_7');
+        expect(elements[0].role).toBe('window');
+        expect(elements[0].name).toBe('My App');
+        expect(elements[0].bounds).toEqual([939, 402, 661, 465]);
+      });
+
+      it('should run the pyatspi helper script with python3', async () => {
+        mockHelper();
+
+        await reader.readUI({ windowTitle: 'My App', depth: 4 });
+
+        const [args] = callsOf(mockExecFile, 'python3');
+        expect(args![0]).toMatch(/scripts[\\/]atspi_tree\.py$/);
+        expect(args!.slice(1)).toEqual(['--depth=4', '--title=My App']);
+        expect(mockExecFile).toHaveBeenCalledWith(
+          'python3',
+          expect.any(Array),
+          expect.objectContaining({ timeout: 60000, maxBuffer: 10 * 1024 * 1024 }),
+          expect.any(Function)
+        );
+      });
+
+      it('should pass a title as one argument, whatever it contains', async () => {
+        mockHelper();
+
+        await reader.readUI({ windowTitle: '--pid=1 "; rm -rf ~' });
+
+        expect(callsOf(mockExecFile, 'python3')[0]!.at(-1)).toBe('--title=--pid=1 "; rm -rf ~');
+      });
+
+      it('should read the window that is active according to the window manager', async () => {
+        mockHelper();
+
+        await reader.readUI();
+
+        expect(callsOf(mockExecFile, 'xdotool')).toEqual([['getactivewindow', 'getwindowpid']]);
+        expect(callsOf(mockExecFile, 'python3')[0]!.slice(1)).toEqual(['--depth=10', '--pid=4242']);
+      });
+
+      it('should let the helper pick the active window when xdotool cannot', async () => {
+        mockCommands(mockExecFile, { python3: '[]', xdotool: exitError(1) });
+
+        await reader.readUI();
+
+        expect(callsOf(mockExecFile, 'python3')[0]!.slice(1)).toEqual(['--depth=10']);
+      });
+
+      it('should convert AT-SPI roles to friendly names', async () => {
+        mockHelper();
+
+        const elements = await reader.readUI({ windowTitle: 'My App' });
+        const roles = elements[0].children![0].children!.map((c) => c.role);
+
+        expect(elements[0].children![0].role).toBe('group'); // filler
+        expect(roles).toEqual(['button', 'checkbox', 'textfield', 'text', 'tab']);
+      });
+
+      it('should keep values, disabled state and descriptions', async () => {
+        mockHelper();
+
+        const elements = await reader.readUI({ windowTitle: 'My App' });
+        const [save, wrap, search] = elements[0].children![0].children!;
+
+        expect(save).toMatchObject({ name: 'Save', description: 'Save document', enabled: true });
+        expect(wrap).toMatchObject({ name: 'Wrap lines', value: 'checked', enabled: false });
+        expect(search).toMatchObject({ name: 'Search', value: 'hello' });
+      });
+
+      it('should filter for interactive elements (AT-SPI roles)', async () => {
+        mockHelper();
+
+        const elements = await reader.readUI({ windowTitle: 'My App', filter: 'interactive' });
+
+        const allElements: string[] = [];
+        const collect = (els: typeof elements) => {
+          for (const el of els) {
+            allElements.push(el.role);
+            if (el.children) collect(el.children);
+          }
+        };
+        collect(elements);
+
+        expect(allElements).toEqual(['window', 'group', 'button', 'checkbox', 'textfield', 'tab']);
+      });
+
+      it('should handle an empty tree', async () => {
+        mockHelper([]);
+
+        await expect(reader.readUI({ windowTitle: 'Nope' })).resolves.toEqual([]);
+      });
+    });
+
+    describe('getElementCenter / findElements', () => {
+      it('should calculate the click target from desktop coordinates', async () => {
+        mockHelper();
+        await reader.readUI({ windowTitle: 'My App' });
+
+        const [save] = reader.findElements(await reader.readUI({ windowTitle: 'My App' }), 'Save');
+
+        expect(save!.role).toBe('button');
+        // Save: position [950, 430], size [80, 28]
+        expect(reader.getElementCenter(save!.ref)).toEqual([990, 444]);
+      });
+
+      it('should find elements by friendly role and value', async () => {
+        mockHelper();
+        const elements = await reader.readUI({ windowTitle: 'My App' });
+
+        expect(reader.findElements(elements, 'checkbox').map((e) => e.name)).toEqual(['Wrap lines']);
+        expect(reader.findElements(elements, 'hello').map((e) => e.name)).toEqual(['Search']);
+      });
+    });
+
+    describe('error handling', () => {
+      it('should pass on the install hint when pyatspi is missing', async () => {
+        const hint = 'pyatspi is not available (No module named pyatspi). Install it with: sudo apt install python3-pyatspi';
+        mockCommands(mockExecFile, { python3: exitError(3, `${hint}\n`), xdotool: '4242\n' });
+
+        await expect(reader.readUI()).rejects.toThrow(`Failed to read accessibility tree: ${hint}`);
+      });
+
+      it('should report the last line of a Python traceback', async () => {
+        const traceback = 'Traceback (most recent call last):\n  File "atspi_tree.py", line 1\nRuntimeError: bus gone\n';
+        mockCommands(mockExecFile, { python3: exitError(1, traceback), xdotool: '4242\n' });
+
+        await expect(reader.readUI()).rejects.toThrow('Failed to read accessibility tree: RuntimeError: bus gone');
+      });
+
+      it('should say how to install a missing python3', async () => {
+        mockCommands(mockExecFile, { xdotool: '4242\n' });
+
+        await expect(reader.readUI()).rejects.toThrow('python3 is not installed');
+      });
+
+      it('should reject Wayland sessions, where element positions are not global', async () => {
+        stubLinux('wayland');
+        mockHelper();
+
+        await expect(reader.readUI()).rejects.toThrow('does not support Wayland');
+        expect(mockExecFile).not.toHaveBeenCalled();
+      });
+    });
+  });
+
   describe('unsupported platform', () => {
     beforeEach(() => {
-      vi.stubGlobal('process', { ...process, platform: 'linux' });
+      vi.stubGlobal('process', { ...process, platform: 'freebsd' });
     });
 
     afterEach(() => {

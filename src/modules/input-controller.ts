@@ -1,12 +1,15 @@
 /**
  * InputController Module
  * Mouse: Swift/CGEvent on macOS (robotjs moveMouse broken on Sequoia), robotjs on Windows
- * Keyboard: robotjs (cross-platform)
+ *        and Linux (X11, via the XTest extension)
+ * Keyboard: robotjs (cross-platform); text on Linux is typed with xdotool, because robotjs
+ *        assumes a US keyboard layout there
  */
 
 import robot from '@jitsi/robotjs';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import { assertX11, runToolWithInput } from './linux.js';
 import type { ClickOptions, TypeOptions, KeyOptions, ScrollOptions, DragOptions } from '../types/index.js';
 
 const execFileAsync = promisify(execFile);
@@ -85,6 +88,7 @@ export class InputController {
   async click(options: ClickOptions): Promise<void> {
     const { coordinate, button = 'left', doubleClick = false } = options;
     const [x, y] = coordinate;
+    ensureInputSupported();
 
     if (process.platform === 'darwin') {
       await this.clickMacOS(x, y, button, doubleClick);
@@ -103,8 +107,11 @@ export class InputController {
    */
   async type(options: TypeOptions): Promise<void> {
     const { text, slowly = false } = options;
+    ensureInputSupported();
 
-    if (slowly) {
+    if (process.platform === 'linux') {
+      await this.typeLinux(text, slowly);
+    } else if (slowly) {
       for (const char of text) {
         robot.typeString(char);
         await sleep(50);
@@ -119,6 +126,7 @@ export class InputController {
    */
   async key(options: KeyOptions): Promise<void> {
     const { key, repeat = 1 } = options;
+    ensureInputSupported();
 
     const parts = key.split('+').map((p) => resolveKey(p));
     const modifiers: string[] = [];
@@ -157,9 +165,12 @@ export class InputController {
     const { startCoordinate, endCoordinate } = options;
     const [sx, sy] = startCoordinate;
     const [ex, ey] = endCoordinate;
+    ensureInputSupported();
 
     if (process.platform === 'darwin') {
       await this.dragMacOS(sx, sy, ex, ey);
+    } else if (process.platform === 'linux') {
+      await this.dragLinux(sx, sy, ex, ey);
     } else {
       robot.moveMouse(sx, sy);
       robot.mouseToggle('down');
@@ -175,17 +186,55 @@ export class InputController {
   async scroll(options: ScrollOptions): Promise<void> {
     const { coordinate, direction, amount = 3 } = options;
     const [x, y] = coordinate;
+    ensureInputSupported();
 
     if (process.platform === 'darwin') {
       await this.scrollMacOS(x, y, direction, amount);
     } else {
+      // robotjs maps a positive x to wheel button 6 (left) on X11, the opposite of Windows
+      const horizontal = process.platform === 'linux' ? -amount : amount;
       robot.moveMouse(x, y);
       switch (direction) {
         case 'up': robot.scrollMouse(0, amount); break;
         case 'down': robot.scrollMouse(0, -amount); break;
-        case 'left': robot.scrollMouse(-amount, 0); break;
-        case 'right': robot.scrollMouse(amount, 0); break;
+        case 'left': robot.scrollMouse(-horizontal, 0); break;
+        case 'right': robot.scrollMouse(horizontal, 0); break;
       }
+    }
+  }
+
+  // --- Linux (X11) implementation ---
+
+  /**
+   * Type text with xdotool. robotjs picks keys as if the layout were US: on a German layout
+   * "@" arrives as "q" and "/" as "7", and characters such as umlauts are dropped entirely.
+   * xdotool looks keys up in the active layout and maps characters it lacks temporarily.
+   */
+  private async typeLinux(text: string, slowly: boolean): Promise<void> {
+    if (!text) return;
+    const delayMs = slowly ? 50 : 12;
+    // Typing takes delayMs per character, so the timeout has to grow with the text
+    const timeout = 10000 + [...text].length * delayMs * 2;
+    await runToolWithInput('xdotool', ['type', '--delay', String(delayMs), '--file', '-'], text, timeout);
+  }
+
+  /**
+   * Drag in small steps: X11 toolkits only start a drag once the pointer has travelled
+   * past their drag threshold, which a single jump to the target does not trigger.
+   */
+  private async dragLinux(sx: number, sy: number, ex: number, ey: number): Promise<void> {
+    const steps = 20;
+    robot.moveMouse(sx, sy);
+    robot.mouseToggle('down');
+    try {
+      for (let i = 1; i <= steps; i++) {
+        const progress = i / steps;
+        robot.dragMouse(Math.round(sx + (ex - sx) * progress), Math.round(sy + (ey - sy) * progress));
+        await sleep(10);
+      }
+    } finally {
+      // Never leave the button held down, even if a step fails
+      robot.mouseToggle('up');
     }
   }
 
@@ -272,6 +321,13 @@ scrollEvent?.post(tap: CGEventTapLocation.cghidEventTap)
 
     await swiftMouse(code);
   }
+}
+
+/**
+ * Reject input injection where it cannot work: XTest events do not reach Wayland clients.
+ */
+function ensureInputSupported(): void {
+  if (process.platform === 'linux') assertX11();
 }
 
 function sleep(ms: number): Promise<void> {

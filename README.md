@@ -29,15 +29,17 @@ CoDriver is an MCP server that gives Claude control over any desktop application
 |----------|--------|---------------|-------------|---------------|-------------|-----|
 | **macOS** | Supported | Swift/CGEvent + robotjs | Swift/CoreGraphics | JXA/osascript | screenshot-desktop | tesseract.js |
 | **Windows** | Supported | robotjs | PowerShell + Win32 P/Invoke | PowerShell + UI Automation | PowerShell + GDI | tesseract.js |
-| Linux | Planned | - | - | - | - | - |
+| **Linux (X11)** | Supported | robotjs (XTest), xdotool for text | wmctrl + xdotool + xwininfo/xprop | AT-SPI via pyatspi | screenshot-desktop (ImageMagick) | tesseract.js |
+| Linux (Wayland) | Not supported | - | - | - | - | - |
 
 ## Quick Start
 
 ### Prerequisites
 
 - **Node.js** 20+
-- **macOS** or **Windows 10/11**
+- **macOS**, **Windows 10/11** or **Linux with an X11 session** (developed on Linux Mint)
 - **Windows only**: Visual Studio Build Tools (for robotjs native compilation)
+- **Linux only**: the command line tools listed under [Linux Setup](#linux-setup-x11)
 
 ### macOS Permissions
 
@@ -58,6 +60,44 @@ CoDriver requires two system permissions. Grant them in **System Settings > Priv
 | **Admin** (optional) | Reading UI of admin-elevated processes | Run terminal as Administrator |
 
 > **Note:** robotjs requires **Visual Studio Build Tools** to compile native modules on Windows. Install via `npm install --global windows-build-tools` or download from [Visual Studio](https://visualstudio.microsoft.com/downloads/).
+
+### Linux Setup (X11)
+
+CoDriver drives the desktop through standard X11 tools. Install them once:
+
+```bash
+sudo apt install wmctrl xdotool x11-utils imagemagick libgtk-3-bin python3-pyatspi
+```
+
+| Package | Provides | Used for |
+|---------|----------|----------|
+| `wmctrl` | `wmctrl` | Listing, focusing and closing windows |
+| `xdotool` | `xdotool` | Active window, typing text (honours the keyboard layout) |
+| `x11-utils` | `xwininfo`, `xprop` | Exact window geometry including the frame |
+| `imagemagick` | `import` | Screenshots (via screenshot-desktop) |
+| `libgtk-3-bin` | `gtk-launch` | Launching applications from their desktop entry |
+| `python3-pyatspi` | pyatspi | Reading the accessibility tree (AT-SPI) |
+
+If one of them is missing, the affected tool answers with the package to install.
+
+**Wayland is not supported.** Wayland blocks global screenshots, window management and input
+injection, so every tool rejects a Wayland session with an error. Choose an X11 session at the
+login screen (e.g. "Cinnamon" instead of "Cinnamon on Wayland").
+
+Notes:
+
+- **Accessibility** works out of the box for GTK applications. Qt applications need
+  `QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1`, Chromium/Electron applications `--force-renderer-accessibility`;
+  without it they only expose their window. Use `desktop_ocr` or screenshots for those.
+- **`desktop_read_ui` only returns elements that are currently showing** (closed menus and
+  inactive tabs have no position to click), limited to 2000 elements per call.
+- **`desktop_screenshot` without `screen`** captures the primary output. With several monitors,
+  pass `screen` (from `desktop_displays`) to both the screenshot and the click so coordinates match.
+- **`desktop_screenshot` with `windowTitle`** crops the screen to the window's position, so a
+  window covered by another one shows what is on top. Focus it first with `desktop_windows`.
+- **`desktop_launch`** accepts the name from the application menu, a desktop file ID
+  (`org.gnome.Calculator`) or an executable name. `quit` closes the application's windows like
+  the close button does, so it can still ask to save.
 
 ### Installation
 
@@ -166,7 +206,7 @@ This is more reliable than coordinate-based clicking since elements are identifi
 ```bash
 npm run build        # Compile TypeScript
 npm run dev          # Watch mode (tsx)
-npm test             # Run tests (107 tests)
+npm test             # Run tests
 npm run typecheck    # Type-check without emit
 ```
 
@@ -194,29 +234,29 @@ CoDriver MCP Server (Node.js/TypeScript)
   |     +-- desktop_displays     Monitor listing
   |
   +-- Modules
-        +-- ScreenCapture       screenshot-desktop (macOS) | PowerShell + GDI (Windows), sharp
-        +-- InputController     Swift/CGEvent (macOS) | robotjs (Windows)
-        +-- WindowManager       Swift/CoreGraphics (macOS) | PowerShell+Win32 (Windows)
-        +-- AccessibilityReader JXA/osascript (macOS) | PowerShell+UIA (Windows)
-        +-- AppLauncher         AppleScript (macOS) | PowerShell (Windows)
+        +-- ScreenCapture       screenshot-desktop (macOS, Linux) | PowerShell + GDI (Windows), sharp
+        +-- InputController     Swift/CGEvent (macOS) | robotjs (Windows, Linux) + xdotool for text (Linux)
+        +-- WindowManager       Swift/CoreGraphics (macOS) | PowerShell+Win32 (Windows) | wmctrl+xdotool (Linux)
+        +-- AccessibilityReader JXA/osascript (macOS) | PowerShell+UIA (Windows) | pyatspi helper (Linux)
+        +-- AppLauncher         AppleScript (macOS) | PowerShell (Windows) | gtk-launch+pgrep+wmctrl (Linux)
         +-- OcrEngine           tesseract.js (cross-platform)
 ```
 
 ## Tech Stack
 
-| Component | macOS | Windows |
-|-----------|-------|---------|
-| Runtime | Node.js 20 LTS, TypeScript 5.7+ strict | same |
-| MCP SDK | @modelcontextprotocol/sdk v1.26 | same |
-| Screenshots | screenshot-desktop + sharp | PowerShell + GDI (no helper exe, antivirus-safe) + sharp |
-| Mouse Input | Swift/CGEvent | @jitsi/robotjs |
-| Keyboard Input | @jitsi/robotjs | same |
-| Accessibility | JXA / osascript | PowerShell + UI Automation (System.Windows.Automation) |
-| Window Management | Swift/CoreGraphics | PowerShell + Win32 P/Invoke |
-| App Launcher | AppleScript / osascript | PowerShell (Start-Process / Stop-Process) |
-| OCR | tesseract.js | same |
-| HTTP Transport | Express + StreamableHTTPServerTransport | same |
-| Testing | vitest (107 tests) | same |
+| Component | macOS | Windows | Linux (X11) |
+|-----------|-------|---------|-------------|
+| Runtime | Node.js 20 LTS, TypeScript 5.7+ strict | same | same |
+| MCP SDK | @modelcontextprotocol/sdk v1.26 | same | same |
+| Screenshots | screenshot-desktop + sharp | PowerShell + GDI (no helper exe, antivirus-safe) + sharp | screenshot-desktop (ImageMagick `import`, xrandr) + sharp |
+| Mouse Input | Swift/CGEvent | @jitsi/robotjs | @jitsi/robotjs (XTest) |
+| Keyboard Input | @jitsi/robotjs | same | @jitsi/robotjs for keys, `xdotool type` for text |
+| Accessibility | JXA / osascript | PowerShell + UI Automation (System.Windows.Automation) | AT-SPI via `scripts/atspi_tree.py` (pyatspi) |
+| Window Management | Swift/CoreGraphics | PowerShell + Win32 P/Invoke | wmctrl, xdotool, xwininfo, xprop |
+| App Launcher | AppleScript / osascript | PowerShell (Start-Process / Stop-Process) | gtk-launch, pgrep, wmctrl |
+| OCR | tesseract.js | same | same |
+| HTTP Transport | Express + StreamableHTTPServerTransport | same | same |
+| Testing | vitest | same | same |
 
 ## Roadmap
 
@@ -225,11 +265,12 @@ CoDriver MCP Server (Node.js/TypeScript)
 - [x] **Phase 3: Remote** - HTTP/SSE transport, API-key auth, JPEG compression
 - [x] **Phase 4: Polish** - OCR, drag & drop, app launch, multi-monitor
 - [x] **Phase 5: Windows** - Full Windows 10/11 support
+- [x] **Phase 6: Linux** - X11 desktops (wmctrl, xdotool, AT-SPI); Wayland is detected and rejected
 
 ### Future
 - [x] npm package publishing (`npm install -g codriver-mcp`)
 - [ ] GIF recording
-- [ ] Linux platform support
+- [ ] Wayland support
 
 ## License
 

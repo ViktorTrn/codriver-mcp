@@ -6,24 +6,32 @@
 
 **Analogy:** What "Claude in Chrome" is for the browser, CoDriver is for the entire desktop.
 
-**Current Status:** v0.5.0 - macOS + Windows Support
+**Current Status:** v0.5.1 - macOS + Windows + Linux (X11) Support
 
 ## Architecture
 
 ```
-Claude Code (Mac/Windows)
+Claude Code (Mac/Windows/Linux)
   |
   | MCP Protocol (stdio local / HTTP remote)
   |
-CoDriver MCP Server (macOS / Windows)
+CoDriver MCP Server (macOS / Windows / Linux X11)
   |
-  +-- ScreenCapture       - screenshot-desktop (macOS) | PowerShell+GDI (Windows), sharp
-  +-- InputController     - Swift/CGEvent (macOS) | robotjs (Windows)
-  +-- WindowManager       - Swift/CoreGraphics (macOS) | PowerShell+Win32 (Windows)
-  +-- AccessibilityReader - JXA/osascript (macOS) | PowerShell+UIA (Windows)
-  +-- AppLauncher         - AppleScript (macOS) | PowerShell (Windows)
+  +-- ScreenCapture       - screenshot-desktop (macOS, Linux) | PowerShell+GDI (Windows), sharp
+  +-- InputController     - Swift/CGEvent (macOS) | robotjs (Windows, Linux) + xdotool type (Linux)
+  +-- WindowManager       - Swift/CoreGraphics (macOS) | PowerShell+Win32 (Windows) | wmctrl+xdotool+xwininfo/xprop (Linux)
+  +-- AccessibilityReader - JXA/osascript (macOS) | PowerShell+UIA (Windows) | pyatspi helper script (Linux)
+  +-- AppLauncher         - AppleScript (macOS) | PowerShell (Windows) | gtk-launch+pgrep+wmctrl (Linux)
   +-- OCR Engine          - tesseract.js (cross-platform)
 ```
+
+### Linux (X11) notes
+
+- Every Linux code path starts with `assertX11()` (`src/modules/linux.ts`); Wayland sessions are rejected with a clear error.
+- Window geometry comes from `xwininfo`/`xprop`, never from `wmctrl -G` or `xdotool getwindowgeometry`: both add the frame offset twice.
+- Text is typed with `xdotool type` (stdin), not robotjs: robotjs assumes a US layout on X11 (`@` becomes `q` on a German keyboard).
+- robotjs scrolls horizontally with the opposite sign on X11; `InputController.scroll` compensates.
+- `scripts/atspi_tree.py` is shipped in the npm package (`files`) and resolved relative to `src/modules` / `dist/modules`.
 
 ### Tech Stack
 
@@ -31,10 +39,10 @@ CoDriver MCP Server (macOS / Windows)
 |-------|------------|
 | Runtime | Node.js 20 LTS, TypeScript 5.7+ |
 | MCP SDK | @modelcontextprotocol/sdk v1.26 |
-| Screenshots | screenshot-desktop (macOS) / PowerShell+GDI (Windows) + sharp |
-| Input Control | @jitsi/robotjs v0.6.21 |
-| Window Mgmt | AppleScript/osascript (macOS), platform-native |
-| Accessibility | Platform-native (Windows UIA, macOS AX) - Phase 2 |
+| Screenshots | screenshot-desktop (macOS, Linux) / PowerShell+GDI (Windows) + sharp |
+| Input Control | @jitsi/robotjs v0.6.21 (+ xdotool for text on Linux) |
+| Window Mgmt | AppleScript/osascript (macOS), PowerShell (Windows), wmctrl/xdotool (Linux) |
+| Accessibility | Platform-native (Windows UIA, macOS AX, Linux AT-SPI via pyatspi) |
 | OCR Fallback | tesseract.js |
 | Testing | vitest |
 | Transport | stdio (local) / WebSocket (remote) |
@@ -50,13 +58,19 @@ src/
     input-controller.ts       # Mouse + keyboard (@jitsi/robotjs)
     window-manager.ts         # Window enumeration + control (AppleScript on macOS)
     accessibility.ts          # UI Automation bridge (Phase 2)
+    app-launcher.ts           # Launch / quit / is-running
+    powershell.ts             # Shared helpers for the Windows implementations
+    linux.ts                  # Shared helpers for the Linux implementations (X11 check, tool runner)
     ocr-engine.ts             # Tesseract wrapper (Phase 4)
   transport/                  # MCP transport layers
     websocket.ts              # Remote WebSocket transport (Phase 3)
   types/
     index.ts                  # Shared type definitions
     screenshot-desktop.d.ts   # Type declarations for screenshot-desktop
+scripts/
+  atspi_tree.py               # Linux: dumps the AT-SPI accessibility tree as JSON (pyatspi)
 tests/                        # Test files (vitest)
+  helpers/linux.ts            # Fake Linux session + shell commands routed by name
   screen-capture.test.ts      # ScreenCapture tests
   input-controller.test.ts    # InputController tests
   window-manager.test.ts      # WindowManager tests
@@ -103,6 +117,7 @@ tests/                        # Test files (vitest)
 - vitest for unit tests
 - Test each tool + module independently
 - Mock robotjs/screenshot-desktop in tests
+- Mock shell commands (execFile/spawn) per platform; stub `process.platform` so every test runs on every host
 
 ### MCP SDK Patterns
 - Use `server.registerTool()` with Zod schemas

@@ -5,10 +5,19 @@ vi.mock('node:child_process', () => ({
   execFile: vi.fn(),
 }));
 
+// Linux reads process names from /proc/<pid>/comm
+vi.mock('node:fs/promises', () => ({
+  readFile: vi.fn(),
+}));
+
 import { execFile } from 'node:child_process';
-import { WindowManager } from '../src/modules/window-manager.js';
+import { readFile } from 'node:fs/promises';
+import { WindowManager, parseExtents, parseXwininfo } from '../src/modules/window-manager.js';
+import { callsOf, exitError, mockCommands, stubLinux } from './helpers/linux.js';
+import type { Responder } from './helpers/linux.js';
 
 const mockExecFile = vi.mocked(execFile);
+const mockReadFile = vi.mocked(readFile);
 
 function mockExecSuccess(stdout: string) {
   mockExecFile.mockImplementation((cmd, _args, _opts, callback) => {
@@ -198,9 +207,261 @@ describe('WindowManager', () => {
     });
   });
 
+  describe('Linux (X11)', () => {
+    // Captured on Linux Mint (Xfwm4): a panel, a framed terminal and a client-side decorated app
+    const WMCTRL_LIST = [
+      '0x00e00003 -1 11072  xfce4-panel.Xfce4-panel  mint xfce4-panel',
+      '0x04a00003  0 13822  xfce4-terminal.Xfce4-terminal  mint Terminal - vtl@mint: ~',
+      '0x01000003  0 0      com.anthropic.claude.com.anthropic.Claude  mint Claude',
+      '',
+    ].join('\n');
+
+    function xwininfo(x: number, y: number, width: number, height: number, mapState = 'IsViewable') {
+      return [
+        '',
+        'xwininfo: Window id: 0x4a00003 "Terminal"',
+        '',
+        `  Absolute upper-left X:  ${x}`,
+        `  Absolute upper-left Y:  ${y}`,
+        '  Relative upper-left X:  3',
+        '  Relative upper-left Y:  24',
+        `  Width: ${width}`,
+        `  Height: ${height}`,
+        '  Depth: 32',
+        '  Border width: 0',
+        `  Map State: ${mapState}`,
+        '  Override Redirect State: no',
+        '',
+      ].join('\n');
+    }
+
+    const NO_EXTENTS = '_NET_FRAME_EXTENTS:  not found.\n_GTK_FRAME_EXTENTS:  not found.\n';
+
+    /** Geometry and extents per window ID, as the X server reports them */
+    const GEOMETRY: Record<string, { info: string; props: string }> = {
+      '0xe00003': { info: xwininfo(0, 867, 1600, 33), props: NO_EXTENTS },
+      // Client area inside a frame with a 24px title bar
+      '0x4a00003': {
+        info: xwininfo(942, 426, 655, 438),
+        props: '_NET_FRAME_EXTENTS(CARDINAL) = 3, 3, 24, 3\n_GTK_FRAME_EXTENTS:  not found.\n',
+      },
+      // Client-side decorations: the X window includes an invisible shadow margin
+      '0x1000003': {
+        info: xwininfo(184, 23, 1232, 842),
+        props: '_NET_FRAME_EXTENTS(CARDINAL) = 0, 0, 0, 0\n_GTK_FRAME_EXTENTS(CARDINAL) = 16, 16, 10, 32\n',
+      },
+    };
+
+    function mockDesktop(overrides: Record<string, Responder> = {}) {
+      mockCommands(mockExecFile, {
+        wmctrl: WMCTRL_LIST,
+        xdotool: `${0x04a00003}\n`,
+        xwininfo: (args) => GEOMETRY[args[1]!]!.info,
+        xprop: (args) => GEOMETRY[args[1]!]!.props,
+        ...overrides,
+      });
+    }
+
+    beforeEach(() => {
+      stubLinux();
+      mockReadFile.mockImplementation((async (path: string) => {
+        if (path === '/proc/13822/comm') return 'xfce4-terminal\n';
+        if (path === '/proc/11072/comm') return 'xfce4-panel\n';
+        throw new Error('ENOENT');
+      }) as never);
+    });
+
+    afterEach(() => {
+      vi.unstubAllGlobals();
+    });
+
+    describe('listWindows', () => {
+      it('should list windows from wmctrl with their process names', async () => {
+        mockDesktop();
+
+        const windows = await wm.listWindows();
+
+        expect(windows.map((w) => [w.id, w.title, w.processName])).toEqual([
+          [0x00e00003, 'xfce4-panel', 'xfce4-panel'],
+          [0x04a00003, 'Terminal - vtl@mint: ~', 'xfce4-terminal'],
+          // No PID announced: fall back to WM_CLASS
+          [0x01000003, 'Claude', 'com.anthropic.claude.com.anthropic.Claude'],
+        ]);
+      });
+
+      it('should report the bounds including the window manager frame', async () => {
+        mockDesktop();
+
+        const terminal = (await wm.listWindows())[1]!;
+
+        // Client 655x438 at (942, 426) plus frame 3/3/24/3
+        expect(terminal).toMatchObject({ x: 939, y: 402, width: 661, height: 465 });
+      });
+
+      it('should exclude the invisible shadow of client-side decorated windows', async () => {
+        mockDesktop();
+
+        const claude = (await wm.listWindows())[2]!;
+
+        expect(claude).toMatchObject({ x: 200, y: 33, width: 1200, height: 800 });
+      });
+
+      it('should read geometry from xwininfo instead of wmctrl -G or xdotool', async () => {
+        mockDesktop();
+
+        await wm.listWindows();
+
+        // Both report positions shifted by the frame size, see parseXwininfo
+        expect(callsOf(mockExecFile, 'wmctrl')).toEqual([['-l', '-p', '-x']]);
+        expect(callsOf(mockExecFile, 'xdotool')).toEqual([['getactivewindow']]);
+        expect(callsOf(mockExecFile, 'xwininfo')).toContainEqual(['-id', '0x4a00003']);
+        expect(callsOf(mockExecFile, 'xprop')).toContainEqual(
+          ['-id', '0x4a00003', '_NET_FRAME_EXTENTS', '_GTK_FRAME_EXTENTS']
+        );
+      });
+
+      it('should mark the active window as focused', async () => {
+        mockDesktop();
+
+        const windows = await wm.listWindows();
+
+        expect(windows.map((w) => w.isFocused)).toEqual([false, true, false]);
+      });
+
+      it('should focus none when no window is active', async () => {
+        mockDesktop({ xdotool: exitError(1) });
+
+        const windows = await wm.listWindows();
+
+        expect(windows.every((w) => !w.isFocused)).toBe(true);
+      });
+
+      it('should flag minimized windows as not visible', async () => {
+        mockDesktop({
+          xwininfo: (args) =>
+            args[1] === '0x4a00003' ? xwininfo(942, 426, 655, 438, 'IsUnMapped') : GEOMETRY[args[1]!]!.info,
+        });
+
+        const windows = await wm.listWindows();
+
+        expect(windows.map((w) => w.isVisible)).toEqual([true, false, true]);
+      });
+
+      it('should return an empty array when there are no windows', async () => {
+        mockDesktop({ wmctrl: '' });
+
+        await expect(wm.listWindows()).resolves.toEqual([]);
+      });
+
+      it('should say how to install a missing tool', async () => {
+        mockDesktop({ wmctrl: exitError('ENOENT') });
+        await expect(wm.listWindows()).rejects.toThrow('wmctrl is not installed');
+
+        mockDesktop({ xdotool: exitError('ENOENT') });
+        await expect(wm.listWindows()).rejects.toThrow('sudo apt install xdotool');
+
+        mockDesktop({ xwininfo: exitError('ENOENT') });
+        await expect(wm.listWindows()).rejects.toThrow('sudo apt install x11-utils');
+      });
+
+      it('should reject Wayland sessions without running any command', async () => {
+        stubLinux('wayland');
+        mockDesktop();
+
+        await expect(wm.listWindows()).rejects.toThrow('does not support Wayland');
+        expect(mockExecFile).not.toHaveBeenCalled();
+      });
+    });
+
+    describe('focusWindow', () => {
+      it('should focus a window by title via wmctrl -a', async () => {
+        mockDesktop();
+
+        await expect(wm.focusWindow('Terminal')).resolves.toBeUndefined();
+        expect(callsOf(mockExecFile, 'wmctrl')).toEqual([['-a', 'Terminal']]);
+      });
+
+      it('should focus a window by numeric ID', async () => {
+        mockDesktop();
+
+        await wm.focusWindow(0x04a00003);
+
+        expect(callsOf(mockExecFile, 'wmctrl')).toEqual([['-i', '-a', '0x4a00003']]);
+      });
+
+      it('should pass titles that look like options as a single argument', async () => {
+        mockDesktop();
+
+        await wm.focusWindow('-c; rm -rf ~');
+
+        expect(callsOf(mockExecFile, 'wmctrl')).toEqual([['-a', '-c; rm -rf ~']]);
+      });
+
+      it('should throw when no window matches the title', async () => {
+        // wmctrl exits 1 without any output
+        mockDesktop({ wmctrl: exitError(1) });
+
+        await expect(wm.focusWindow('NonExistent')).rejects.toThrow(
+          'Window with title containing "NonExistent" not found'
+        );
+      });
+
+      it('should throw when the window ID does not exist', async () => {
+        mockDesktop({ wmctrl: exitError(1, 'X Error of failed request:  BadWindow (invalid Window parameter)') });
+
+        await expect(wm.focusWindow(0x09999999)).rejects.toThrow('not found');
+      });
+
+      it('should not report other wmctrl failures as a missing window', async () => {
+        mockDesktop({ wmctrl: exitError(1, 'Cannot open display.') });
+
+        await expect(wm.focusWindow('Terminal')).rejects.toThrow('Failed to focus window');
+      });
+
+      it('should reject Wayland sessions', async () => {
+        stubLinux('wayland');
+        mockDesktop();
+
+        await expect(wm.focusWindow('Terminal')).rejects.toThrow('does not support Wayland');
+        expect(mockExecFile).not.toHaveBeenCalled();
+      });
+    });
+
+    describe('parseXwininfo', () => {
+      it('should read the absolute client geometry, not the frame-relative one', () => {
+        expect(parseXwininfo(xwininfo(942, 426, 655, 438))).toEqual({
+          x: 942, y: 426, width: 655, height: 438, viewable: true,
+        });
+      });
+
+      it('should handle negative coordinates and unmapped windows', () => {
+        expect(parseXwininfo(xwininfo(-1280, -20, 800, 600, 'IsUnMapped'))).toEqual({
+          x: -1280, y: -20, width: 800, height: 600, viewable: false,
+        });
+      });
+
+      it('should return null for unexpected output', () => {
+        expect(parseXwininfo('xwininfo: error: No such window with id 0x123')).toBeNull();
+      });
+    });
+
+    describe('parseExtents', () => {
+      it('should read left, right, top, bottom', () => {
+        const props = '_NET_FRAME_EXTENTS(CARDINAL) = 3, 3, 24, 3\n_GTK_FRAME_EXTENTS(CARDINAL) = 16, 16, 10, 32\n';
+
+        expect(parseExtents(props, '_NET_FRAME_EXTENTS')).toEqual([3, 3, 24, 3]);
+        expect(parseExtents(props, '_GTK_FRAME_EXTENTS')).toEqual([16, 16, 10, 32]);
+      });
+
+      it('should default to zero when the property is not set', () => {
+        expect(parseExtents(NO_EXTENTS, '_NET_FRAME_EXTENTS')).toEqual([0, 0, 0, 0]);
+      });
+    });
+  });
+
   describe('unsupported platform', () => {
     beforeEach(() => {
-      vi.stubGlobal('process', { ...process, platform: 'linux' });
+      vi.stubGlobal('process', { ...process, platform: 'freebsd' });
     });
 
     afterEach(() => {

@@ -3,14 +3,51 @@
  * Handles window enumeration, focus, and management.
  * macOS: CoreGraphics (listing) + AppleScript (focus).
  * Windows: PowerShell + inline C# (Win32 P/Invoke).
+ * Linux (X11): wmctrl (listing, focus) + xdotool (active window) + xwininfo/xprop (geometry).
  */
 
 import { execFile } from 'node:child_process';
+import { readFile } from 'node:fs/promises';
 import { promisify } from 'node:util';
 import { PS_FLAGS, PS_UTF8_OUTPUT, escapePowerShell } from './powershell.js';
+import { assertX11, exitCode, listX11Windows, runTool, windowIdArg } from './linux.js';
 import type { WindowInfo } from '../types/index.js';
 
 const execFileAsync = promisify(execFile);
+
+/** Extents as [left, right, top, bottom], the order of _NET_FRAME_EXTENTS */
+type Extents = [number, number, number, number];
+
+/**
+ * Parse `xwininfo -id`: absolute position and size of the client window, and whether it is mapped.
+ * Used instead of `wmctrl -G` / `xdotool getwindowgeometry`, which both add the offset of the
+ * client inside the window manager frame a second time (title bar height on most desktops).
+ */
+export function parseXwininfo(
+  stdout: string,
+): { x: number; y: number; width: number; height: number; viewable: boolean } | null {
+  const num = (label: string): number | null => {
+    const match = new RegExp(`^\\s*${label}:\\s+(-?\\d+)`, 'm').exec(stdout);
+    return match ? Number(match[1]) : null;
+  };
+  const x = num('Absolute upper-left X');
+  const y = num('Absolute upper-left Y');
+  const width = num('Width');
+  const height = num('Height');
+  if (x == null || y == null || width == null || height == null) return null;
+  return { x, y, width, height, viewable: /^\s*Map State:\s+IsViewable/m.test(stdout) };
+}
+
+/**
+ * Parse an extents property from `xprop` output, e.g. `_NET_FRAME_EXTENTS(CARDINAL) = 3, 3, 24, 3`.
+ * Returns zeros if the property is not set.
+ */
+export function parseExtents(stdout: string, property: string): Extents {
+  const match = new RegExp(`^${property}\\(CARDINAL\\) = (\\d+), (\\d+), (\\d+), (\\d+)`, 'm').exec(stdout);
+  return match
+    ? [Number(match[1]), Number(match[2]), Number(match[3]), Number(match[4])]
+    : [0, 0, 0, 0];
+}
 
 
 export class WindowManager {
@@ -20,15 +57,18 @@ export class WindowManager {
   async listWindows(): Promise<WindowInfo[]> {
     if (process.platform === 'darwin') return this.listWindowsMacOS();
     if (process.platform === 'win32') return this.listWindowsWindows();
+    if (process.platform === 'linux') return this.listWindowsLinux();
     throw new Error(`Window listing not implemented for ${process.platform}.`);
   }
 
   /**
    * Focus a window by title (substring match) or window ID.
+   * A numeric ID (as returned by listWindows) is only honoured on Linux.
    */
   async focusWindow(titleOrId: string | number): Promise<void> {
     if (process.platform === 'darwin') return this.focusWindowMacOS(String(titleOrId));
     if (process.platform === 'win32') return this.focusWindowWindows(String(titleOrId));
+    if (process.platform === 'linux') return this.focusWindowLinux(titleOrId);
     throw new Error(`Window focus not implemented for ${process.platform}.`);
   }
 
@@ -351,6 +391,112 @@ if ($proc) {
       if (msg.includes('not found')) {
         throw error;
       }
+      throw new Error(`Failed to focus window: ${msg}`);
+    }
+  }
+
+  // --- Linux (X11) Implementation ---
+
+  private async listWindowsLinux(): Promise<WindowInfo[]> {
+    assertX11();
+    try {
+      const [windows, activeId] = await Promise.all([listX11Windows(), this.activeWindowIdLinux()]);
+      return await Promise.all(
+        windows.map(async (win) => {
+          const [bounds, processName] = await Promise.all([
+            this.visibleBoundsLinux(win.id),
+            this.processNameLinux(win.pid, win.wmClass),
+          ]);
+          return {
+            id: win.id,
+            processName,
+            title: win.title,
+            x: bounds.x,
+            y: bounds.y,
+            width: bounds.width,
+            height: bounds.height,
+            isFocused: win.id === activeId,
+            isVisible: bounds.viewable,
+          };
+        }),
+      );
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      throw new Error(`Failed to list windows: ${msg}`);
+    }
+  }
+
+  /** ID of the active window, or null if none is (e.g. right after closing one) */
+  private async activeWindowIdLinux(): Promise<number | null> {
+    try {
+      const { stdout } = await runTool('xdotool', ['getactivewindow']);
+      const id = Number(stdout.trim());
+      return Number.isInteger(id) && id > 0 ? id : null;
+    } catch (error) {
+      // xdotool exits 1 when no window is active; a missing binary must still surface
+      if (typeof exitCode(error) === 'number') return null;
+      throw error;
+    }
+  }
+
+  /**
+   * Bounds of the window as the user sees it, in desktop coordinates:
+   * the client area plus the window manager frame (_NET_FRAME_EXTENTS), minus the invisible
+   * shadow margin of client-side decorated GTK windows (_GTK_FRAME_EXTENTS).
+   */
+  private async visibleBoundsLinux(
+    id: number,
+  ): Promise<{ x: number; y: number; width: number; height: number; viewable: boolean }> {
+    const idArg = windowIdArg(id);
+    const [info, props] = await Promise.all([
+      runTool('xwininfo', ['-id', idArg]),
+      runTool('xprop', ['-id', idArg, '_NET_FRAME_EXTENTS', '_GTK_FRAME_EXTENTS']),
+    ]);
+    const client = parseXwininfo(info.stdout);
+    if (!client) throw new Error(`Could not read geometry of window ${idArg}`);
+
+    const [frameLeft, frameRight, frameTop, frameBottom] = parseExtents(props.stdout, '_NET_FRAME_EXTENTS');
+    const [gtkLeft, gtkRight, gtkTop, gtkBottom] = parseExtents(props.stdout, '_GTK_FRAME_EXTENTS');
+    return {
+      x: client.x - frameLeft + gtkLeft,
+      y: client.y - frameTop + gtkTop,
+      width: client.width + frameLeft + frameRight - gtkLeft - gtkRight,
+      height: client.height + frameTop + frameBottom - gtkTop - gtkBottom,
+      viewable: client.viewable,
+    };
+  }
+
+  /** Process name as pgrep sees it; WM_CLASS if the window does not announce its PID */
+  private async processNameLinux(pid: number, wmClass: string): Promise<string> {
+    if (pid > 0) {
+      try {
+        return (await readFile(`/proc/${pid}/comm`, 'utf8')).trim();
+      } catch {
+        // Process of another user or host, or already gone
+      }
+    }
+    return wmClass;
+  }
+
+  private async focusWindowLinux(titleOrId: string | number): Promise<void> {
+    assertX11();
+    // wmctrl -a matches the title as a case-insensitive substring; -i takes a window ID instead
+    const args = typeof titleOrId === 'number'
+      ? ['-i', '-a', windowIdArg(titleOrId)]
+      : ['-a', titleOrId];
+    try {
+      await runTool('wmctrl', args);
+    } catch (error) {
+      // wmctrl exits 1 for an unknown title (silently) or an unknown ID (X BadWindow error)
+      const stderr = String((error as { stderr?: unknown }).stderr ?? '');
+      if (exitCode(error) === 1 && (!stderr.trim() || stderr.includes('BadWindow'))) {
+        throw new Error(
+          typeof titleOrId === 'number'
+            ? `Window with ID ${titleOrId} not found`
+            : `Window with title containing "${titleOrId}" not found`
+        );
+      }
+      const msg = error instanceof Error ? error.message : String(error);
       throw new Error(`Failed to focus window: ${msg}`);
     }
   }

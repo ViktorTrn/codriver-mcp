@@ -24,6 +24,8 @@ export interface WindowInfo {
   width: number;
   height: number;
   isFocused: boolean;
+  /** False while minimized or on another workspace (Linux only) */
+  isVisible?: boolean;
 }
 
 /** Screenshot options */
@@ -80,7 +82,7 @@ export interface DragOptions {
 export interface DisplayInfo {
   id: number;
   name: string;
-  /** Bounds in virtual desktop coordinates (Windows only, may be negative) */
+  /** Bounds in virtual desktop coordinates (Windows and Linux, may be negative on Windows) */
   x?: number;
   y?: number;
   width?: number;
@@ -122,7 +124,7 @@ export interface TypeWithRefOptions extends TypeOptions {
   ref?: string;
 }
 
-/** Raw UI element before ref assignment (from JXA on macOS, UIA on Windows) */
+/** Raw UI element before ref assignment (from JXA on macOS, UIA on Windows, AT-SPI on Linux) */
 export interface RawUIElement {
   role: string | null;
   title: string | null;

@@ -10,7 +10,7 @@ jobs:
   build:
     strategy:
       matrix:
-        os: [macos-latest, windows-latest]
+        os: [macos-latest, windows-latest, ubuntu-latest]
     runs-on: ${{ matrix.os }}
 
     steps:
@@ -28,3 +28,8 @@ jobs:
       - run: npm test
 
       - run: npm run build
+
+      # The AT-SPI helper is not covered by tsc; pyatspi itself is mocked away in the unit tests
+      - name: Check Python helper syntax
+        if: runner.os == 'Linux'
+        run: python3 -m py_compile scripts/atspi_tree.py

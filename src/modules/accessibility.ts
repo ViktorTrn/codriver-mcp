@@ -2,18 +2,24 @@
  * Accessibility Module
  * macOS: JXA (JavaScript for Automation) via osascript
  * Windows: UI Automation via PowerShell + inline C# (System.Windows.Automation)
+ * Linux (X11): AT-SPI via a Python helper script using pyatspi (scripts/atspi_tree.py)
  * Provides UI element enumeration with ref IDs for programmatic interaction.
  */
 
 import { execFile } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { PS_FLAGS, PS_UTF8_OUTPUT, escapePowerShell } from './powershell.js';
+import { assertX11, runTool } from './linux.js';
 import type { UIElement, ReadUIOptions, RawUIElement, Region } from '../types/index.js';
 
 const execFileAsync = promisify(execFile);
 
+/** AT-SPI helper script; two levels up from both src/modules and dist/modules */
+const ATSPI_SCRIPT = fileURLToPath(new URL('../../scripts/atspi_tree.py', import.meta.url));
 
-/** Interactive roles that are typically actionable (macOS AX + Windows UIA) */
+
+/** Interactive roles that are typically actionable (macOS AX + Windows UIA + Linux AT-SPI) */
 const INTERACTIVE_ROLES = new Set([
   // macOS AX roles
   'AXButton', 'AXCheckBox', 'AXRadioButton', 'AXTextField', 'AXTextArea',
@@ -26,6 +32,12 @@ const INTERACTIVE_ROLES = new Set([
   'Hyperlink', 'Tab', 'TabItem', 'MenuItem', 'Menu', 'MenuBar',
   'ToolBar', 'List', 'ListItem', 'Table', 'Tree', 'TreeItem',
   'DataGrid', 'DataItem', 'ScrollBar', 'Spinner',
+  // Linux AT-SPI role names ("entry" and "text area" are editable text, see atspi_tree.py)
+  'push button', 'button', 'toggle button', 'check box', 'radio button', 'entry', 'text area',
+  'password text', 'combo box', 'slider', 'spin button', 'scroll bar', 'link',
+  'page tab', 'page tab list', 'menu', 'menu bar', 'menu item', 'check menu item',
+  'radio menu item', 'tool bar', 'list', 'list item', 'table', 'table cell',
+  'tree', 'tree table', 'tree item', 'terminal',
 ]);
 
 export class AccessibilityReader {
@@ -44,6 +56,8 @@ export class AccessibilityReader {
       rawTree = await this.readTreeJXA(windowTitle, depth);
     } else if (process.platform === 'win32') {
       rawTree = await this.readTreeUIA(windowTitle, depth);
+    } else if (process.platform === 'linux') {
+      rawTree = await this.readTreeAtspi(windowTitle, depth);
     } else {
       throw new Error(`Accessibility reading not implemented for ${process.platform}.`);
     }
@@ -324,6 +338,50 @@ Write-Output ([UIAReader]::ReadTree('${safeTitle}', ${maxDepth}))
     }
   }
 
+  // --- Linux AT-SPI Implementation ---
+
+  private async readTreeAtspi(windowTitle: string | undefined, maxDepth: number): Promise<RawUIElement[]> {
+    assertX11();
+    const args = [ATSPI_SCRIPT, `--depth=${maxDepth}`];
+    if (windowTitle) {
+      args.push(`--title=${windowTitle}`);
+    } else {
+      // The window manager knows the frontmost window reliably; AT-SPI's own "active" state
+      // is also set on helper windows and missing in some toolkits
+      const pid = await this.activeWindowPidLinux();
+      if (pid != null) args.push(`--pid=${pid}`);
+    }
+
+    try {
+      const { stdout, stderr } = await runTool('python3', args, {
+        maxBuffer: 10 * 1024 * 1024,
+        timeout: 60000,
+      });
+      // The helper reports a truncated tree on stderr
+      if (stderr.trim()) console.error(stderr.trim());
+
+      const trimmed = stdout.trim();
+      if (!trimmed || trimmed === '[]') return [];
+      return JSON.parse(trimmed) as RawUIElement[];
+    } catch (error) {
+      // The helper explains missing prerequisites (pyatspi, accessibility bus) on stderr
+      const stderr = String((error as { stderr?: unknown } | null)?.stderr ?? '').trim();
+      const msg = stderr.split('\n').pop() || (error instanceof Error ? error.message : String(error));
+      throw new Error(`Failed to read accessibility tree: ${msg}`);
+    }
+  }
+
+  /** PID owning the active window, or null if it cannot be determined */
+  private async activeWindowPidLinux(): Promise<number | null> {
+    try {
+      const { stdout } = await runTool('xdotool', ['getactivewindow', 'getwindowpid']);
+      const pid = Number(stdout.trim());
+      return Number.isInteger(pid) && pid > 0 ? pid : null;
+    } catch {
+      return null;
+    }
+  }
+
   /**
    * Recursively assign ref IDs to raw elements and build the cache.
    */
@@ -392,7 +450,7 @@ Write-Output ([UIAReader]::ReadTree('${safeTitle}', ${maxDepth}))
 
   /**
    * Convert role names to human-friendly names.
-   * Supports both macOS AX roles and Windows UIA ControlType names.
+   * Supports macOS AX roles, Windows UIA ControlType names and Linux AT-SPI role names.
    */
   private friendlyRole(role: string): string {
     const map: Record<string, string> = {
@@ -480,6 +538,50 @@ Write-Output ([UIAReader]::ReadTree('${safeTitle}', ${maxDepth}))
       Calendar: 'datefield',
       Custom: 'custom',
       Unknown: 'unknown',
+      // Linux AT-SPI role names (lowercase, so they never collide with the names above)
+      frame: 'window',
+      'file chooser': 'dialog',
+      'push button': 'button',
+      'toggle button': 'button',
+      'check box': 'checkbox',
+      'radio button': 'radio',
+      entry: 'textfield',
+      'text area': 'textarea',
+      'password text': 'password',
+      label: 'text',
+      static: 'text',
+      'combo box': 'combobox',
+      'spin button': 'spinner',
+      'scroll bar': 'scrollbar',
+      'progress bar': 'progress',
+      'page tab': 'tab',
+      'page tab list': 'tabgroup',
+      'menu bar': 'menubar',
+      'popup menu': 'menu',
+      'menu item': 'menuitem',
+      'check menu item': 'menuitem',
+      'radio menu item': 'menuitem',
+      'tool bar': 'toolbar',
+      'status bar': 'statusbar',
+      'title bar': 'titlebar',
+      'tool tip': 'tooltip',
+      'list box': 'list',
+      'list item': 'listitem',
+      'table cell': 'cell',
+      'table row': 'row',
+      tree: 'outline',
+      'tree table': 'outline',
+      'tree item': 'treeitem',
+      icon: 'image',
+      panel: 'group',
+      filler: 'group',
+      section: 'group',
+      grouping: 'group',
+      'scroll pane': 'scroll-area',
+      'split pane': 'splitgroup',
+      'document web': 'webarea',
+      'document frame': 'document',
+      'document text': 'document',
     };
     return map[role] ?? role.replace(/^AX/, '').toLowerCase();
   }
