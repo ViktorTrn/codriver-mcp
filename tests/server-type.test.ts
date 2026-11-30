@@ -51,9 +51,10 @@ describe('desktop_type active window check', () => {
     vi.unstubAllGlobals();
   });
 
-  describe('Linux', () => {
+  // The lookup is cheap there: two xdotool calls on Linux, one helper command on Windows
+  describe.each(['linux', 'win32'])('%s', (platform) => {
     beforeEach(() => {
-      vi.stubGlobal('process', { ...process, platform: 'linux' });
+      vi.stubGlobal('process', { ...process, platform });
     });
 
     it('should name the window that received the text', async () => {
@@ -170,9 +171,10 @@ describe('desktop_type active window check', () => {
     });
   });
 
-  describe('Windows', () => {
+  // macOS lists all windows to find the active one, so only on request
+  describe('macOS', () => {
     beforeEach(() => {
-      vi.stubGlobal('process', { ...process, platform: 'win32' });
+      vi.stubGlobal('process', { ...process, platform: 'darwin' });
     });
 
     it('should not look up the active window unless asked to', async () => {

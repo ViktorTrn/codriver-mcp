@@ -60,9 +60,15 @@ export function createServer({ indicator }: ServerOptions = {}): McpServer {
     }
   }
 
-  /** Remember where the focus is after an input action. Linux only: the lookup is slow elsewhere. */
+  /**
+   * Whether the active window is cheap enough to look up around every input action: two xdotool
+   * calls on Linux, one command of the Windows helper (under 1 ms). macOS lists all windows.
+   */
+  const tracksActiveWindow = (): boolean => process.platform === 'linux' || process.platform === 'win32';
+
+  /** Remember where the focus is after an input action, where the lookup is cheap */
   async function rememberActiveWindow(): Promise<void> {
-    if (process.platform === 'linux') lastActiveWindow = await lookUpActiveWindow();
+    if (tracksActiveWindow()) lastActiveWindow = await lookUpActiveWindow();
   }
 
   // === Phase 1: Core Tools ===
@@ -256,8 +262,8 @@ export function createServer({ indicator }: ServerOptions = {}): McpServer {
         await inputController.click({ coordinate: center });
       }
 
-      // The lookup is cheap on Linux; elsewhere it lists all windows, so only do it on request
-      const checkWindow = process.platform === 'linux' || expectWindow !== undefined;
+      // Where the lookup is not cheap (macOS lists all windows), only on request
+      const checkWindow = tracksActiveWindow() || expectWindow !== undefined;
       const before = checkWindow ? await lookUpActiveWindow() : undefined;
 
       if (expectWindow !== undefined) {
@@ -290,7 +296,7 @@ export function createServer({ indicator }: ServerOptions = {}): McpServer {
             'Part of the text may have gone to the other window.',
         );
       }
-      if (process.platform === 'linux') lastActiveWindow = after;
+      if (tracksActiveWindow()) lastActiveWindow = after;
 
       const truncated = text.length > 50 ? text.slice(0, 50) + '...' : text;
       const typed = ref ? `Clicked ${ref} and typed: "${truncated}"` : `Typed: "${truncated}"`;
