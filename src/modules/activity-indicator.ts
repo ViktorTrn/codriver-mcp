@@ -11,10 +11,11 @@
  * The indicator is a courtesy, never a requirement: whatever goes wrong here, tools keep working.
  */
 
-import { spawn, execFileSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { assertX11 } from './linux.js';
+import { hasSwiftToolchain } from './macos.js';
 
 const scriptPath = (name: string): string =>
   fileURLToPath(new URL(`../../scripts/${name}`, import.meta.url));
@@ -33,16 +34,6 @@ interface HelperLaunch {
   available?: () => boolean;
 }
 
-/** Whether a command runs and exits with 0 */
-function succeeds(command: string, args: string[]): boolean {
-  try {
-    execFileSync(command, args, { stdio: 'ignore', timeout: 5000 });
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 const errorText = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
 /** The overlay helper for the current platform, or null where there is none */
@@ -53,9 +44,8 @@ function helperLaunch(): HelperLaunch | null {
         command: 'swift',
         args: [scriptPath('activity_overlay.swift')],
         requirement: 'It needs the Swift toolchain (xcode-select --install).',
-        // Without the Command Line Tools, /usr/bin/swift opens an install dialog that takes
-        // the focus from the application being automated; xcode-select -p never does
-        available: () => succeeds('xcode-select', ['-p']),
+        // Without the Command Line Tools, swift would open an install dialog that takes the focus
+        available: hasSwiftToolchain,
       };
     case 'linux':
       try {

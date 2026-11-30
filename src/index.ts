@@ -16,6 +16,7 @@
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { createServer } from './server.js';
 import { createActivityIndicator } from './modules/activity-indicator.js';
+import { prewarmSwift } from './modules/macos.js';
 import { startHttpTransport } from './transport/streamable-http.js';
 
 interface CliArgs {
@@ -126,6 +127,9 @@ Remote Configuration (HTTP transport):
     console.log('codriver-mcp v0.6.2');
     process.exit(0);
   }
+
+  // macOS: fill Swift's module cache before the first click or key press needs it, see macos.ts
+  prewarmSwift();
 
   // Border around the screen while tools are running (macOS, Linux), see activity-indicator.ts
   const indicator = createActivityIndicator();
