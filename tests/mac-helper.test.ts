@@ -25,6 +25,7 @@ vi.mock('../src/modules/macos.js', () => ({
 import { createHash } from 'node:crypto';
 import { execFile, spawn } from 'node:child_process';
 import { existsSync, readdirSync, renameSync, statSync, unlinkSync, utimesSync } from 'node:fs';
+import { basename } from 'node:path';
 import { hasSwiftToolchain } from '../src/modules/macos.js';
 import { MacHelper } from '../src/modules/mac-helper.js';
 
@@ -42,17 +43,20 @@ const mockToolchain = vi.mocked(hasSwiftToolchain);
 const currentName = `mac-helper-${createHash('sha256').update('// mac_helper.swift').digest('hex').slice(0, 16)}-${process.arch}`;
 const HOUR = 60 * 60 * 1000;
 
-/** The cache directory holds these files, last modified (or used) that long ago */
+/**
+ * The cache directory holds these files, last modified (or used) that long ago.
+ * Paths are compared by their last part: the tests also run on Windows, where join() uses "\".
+ */
 function cacheFiles(ageByName: Record<string, number>) {
   mockReaddir.mockReturnValue(Object.keys(ageByName) as never);
   mockStat.mockImplementation(((path: string) => {
-    const name = Object.keys(ageByName).find((candidate) => path.endsWith(`/${candidate}`));
+    const name = Object.keys(ageByName).find((candidate) => basename(path) === candidate);
     if (name === undefined) throw Object.assign(new Error(`ENOENT: ${path}`), { code: 'ENOENT' });
     return { mtimeMs: Date.now() - ageByName[name]! };
   }) as never);
 }
 
-const unlinkedNames = () => mockUnlink.mock.calls.map((call) => String(call[0]).split('/').pop());
+const unlinkedNames = () => mockUnlink.mock.calls.map((call) => basename(String(call[0])));
 
 /** Stand-in for the long-running helper: records the commands it gets and answers on demand */
 class FakeHelper extends EventEmitter {
@@ -233,7 +237,7 @@ describe('MacHelper', () => {
 
       await new MacHelper().query(['windows']);
 
-      expect(mockUtimes).toHaveBeenCalledWith(expect.stringMatching(new RegExp(`/${currentName}$`)), expect.any(Date), expect.any(Date));
+      expect(mockUtimes).toHaveBeenCalledWith(expect.stringMatching(new RegExp(`[\\\\/]${currentName}$`)), expect.any(Date), expect.any(Date));
     });
 
     it('should clean up after building a new helper as well', async () => {
