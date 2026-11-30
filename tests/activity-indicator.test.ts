@@ -4,9 +4,10 @@ import { EventEmitter } from 'node:events';
 vi.mock('node:child_process', () => ({
   spawn: vi.fn(),
   execFile: vi.fn(),
+  execFileSync: vi.fn(),
 }));
 
-import { spawn } from 'node:child_process';
+import { spawn, execFileSync } from 'node:child_process';
 import {
   ActivityIndicator,
   createActivityIndicator,
@@ -15,6 +16,7 @@ import {
 import { stubLinux } from './helpers/linux.js';
 
 const mockSpawn = vi.mocked(spawn);
+const mockExecFileSync = vi.mocked(execFileSync);
 
 /** Stand-in for the overlay helper process */
 class FakeHelper extends EventEmitter {
@@ -176,6 +178,43 @@ describe('ActivityIndicator', () => {
       expect(console.error).not.toHaveBeenCalled();
     });
 
+    it('should give up when the helper crashes, instead of restarting it on every tool call', () => {
+      const helpers = fakeHelpers();
+      const indicator = new ActivityIndicator();
+
+      indicator.begin();
+      helpers[0]!.emit('exit', null, 'SIGABRT');
+      indicator.begin();
+
+      expect(mockSpawn).toHaveBeenCalledTimes(1);
+      expect(console.error).toHaveBeenCalledTimes(1);
+      expect(vi.mocked(console.error).mock.calls[0]![0]).toContain('SIGABRT');
+    });
+
+    it('should name the exit code when the helper fails', () => {
+      const helpers = fakeHelpers();
+
+      new ActivityIndicator().begin();
+      helpers[0]!.emit('exit', 1, null);
+
+      expect(vi.mocked(console.error).mock.calls[0]![0]).toContain('code 1');
+    });
+
+    it('should keep tool calls working when the helper cannot even be spawned', () => {
+      mockSpawn.mockImplementationOnce(() => {
+        throw Object.assign(new Error('spawn EPERM'), { code: 'EPERM' });
+      });
+      const indicator = new ActivityIndicator();
+
+      expect(() => indicator.begin()).not.toThrow();
+      expect(() => indicator.end()).not.toThrow();
+      indicator.begin();
+
+      expect(mockSpawn).toHaveBeenCalledTimes(1);
+      expect(console.error).toHaveBeenCalledTimes(1);
+      expect(vi.mocked(console.error).mock.calls[0]![0]).toContain('EPERM');
+    });
+
     it('should stop the helper on dispose', () => {
       const helpers = fakeHelpers();
       const indicator = new ActivityIndicator(5000);
@@ -236,6 +275,22 @@ describe('ActivityIndicator', () => {
       indicator.begin();
 
       expect(mockSpawn).toHaveBeenCalledTimes(1);
+      expect(console.error).toHaveBeenCalledTimes(1);
+      expect(vi.mocked(console.error).mock.calls[0]![0]).toContain('xcode-select --install');
+    });
+
+    it('should not run swift without the Command Line Tools, whose install dialog would take the focus', () => {
+      fakeHelpers();
+      mockExecFileSync.mockImplementationOnce(() => {
+        throw new Error('xcode-select: error: unable to get active developer directory');
+      });
+      const indicator = new ActivityIndicator();
+
+      indicator.begin();
+      indicator.begin();
+
+      expect(mockExecFileSync).toHaveBeenCalledWith('xcode-select', ['-p'], expect.anything());
+      expect(mockSpawn).not.toHaveBeenCalled();
       expect(console.error).toHaveBeenCalledTimes(1);
       expect(vi.mocked(console.error).mock.calls[0]![0]).toContain('xcode-select --install');
     });

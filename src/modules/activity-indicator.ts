@@ -11,13 +11,16 @@
  * The indicator is a courtesy, never a requirement: whatever goes wrong here, tools keep working.
  */
 
-import { spawn } from 'node:child_process';
+import { spawn, execFileSync } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { assertX11 } from './linux.js';
 
 const scriptPath = (name: string): string =>
   fileURLToPath(new URL(`../../scripts/${name}`, import.meta.url));
+
+/** Signals a crashing helper dies from; any other signal ended it on purpose (dispose, logout) */
+const CRASH_SIGNALS = new Set<string>(['SIGABRT', 'SIGBUS', 'SIGFPE', 'SIGILL', 'SIGSEGV', 'SIGTRAP']);
 
 /** How to start the overlay helper on this platform */
 interface HelperLaunch {
@@ -26,7 +29,21 @@ interface HelperLaunch {
   env?: NodeJS.ProcessEnv;
   /** What the helper needs, for the message when it cannot run */
   requirement: string;
+  /** Checked once before the first start; false means the helper cannot run here */
+  available?: () => boolean;
 }
+
+/** Whether a command runs and exits with 0 */
+function succeeds(command: string, args: string[]): boolean {
+  try {
+    execFileSync(command, args, { stdio: 'ignore', timeout: 5000 });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+const errorText = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
 /** The overlay helper for the current platform, or null where there is none */
 function helperLaunch(): HelperLaunch | null {
@@ -36,6 +53,9 @@ function helperLaunch(): HelperLaunch | null {
         command: 'swift',
         args: [scriptPath('activity_overlay.swift')],
         requirement: 'It needs the Swift toolchain (xcode-select --install).',
+        // Without the Command Line Tools, /usr/bin/swift opens an install dialog that takes
+        // the focus from the application being automated; xcode-select -p never does
+        available: () => succeeds('xcode-select', ['-p']),
       };
     case 'linux':
       try {
@@ -120,14 +140,32 @@ export class ActivityIndicator {
       this.unavailable = true;
       return null;
     }
+    if (launch.available && !launch.available()) {
+      this.giveUp('its toolchain is missing', launch.requirement);
+      return null;
+    }
 
-    const child = spawn(launch.command, launch.args, {
-      stdio: ['pipe', 'ignore', 'ignore'],
-      ...(launch.env ? { env: launch.env } : {}),
+    let child: ChildProcess;
+    try {
+      child = spawn(launch.command, launch.args, {
+        stdio: ['pipe', 'ignore', 'ignore'],
+        ...(launch.env ? { env: launch.env } : {}),
+      });
+    } catch (error) {
+      // spawn reports most failures as an 'error' event, but throws for some (EPERM, ENOMEM)
+      this.giveUp(`the helper could not start (${errorText(error)})`, launch.requirement);
+      return null;
+    }
+    child.once('error', (error) =>
+      this.helperGone(child, `the helper could not start (${error.message})`, launch.requirement));
+    child.once('exit', (code, signal) => {
+      // Ended by a signal other than a crash: dispose or session shutdown, not a failure
+      const failure =
+        code !== null
+          ? code !== 0 ? `the helper exited with code ${code}` : null
+          : signal && CRASH_SIGNALS.has(signal) ? `the helper crashed (${signal})` : null;
+      this.helperGone(child, failure, launch.requirement);
     });
-    child.once('error', () => this.helperGone(child, true, launch.requirement));
-    // Exit code null: ended by a signal (dispose, session shutdown), not a failure
-    child.once('exit', (code) => this.helperGone(child, code !== null && code !== 0, launch.requirement));
     // The helper may exit while a command is on its way
     child.stdin?.on('error', () => {});
     // The helper ends itself when our end of the pipe closes; it must not keep us alive
@@ -137,16 +175,21 @@ export class ActivityIndicator {
     return child;
   }
 
-  private helperGone(child: ChildProcess, failed: boolean, requirement: string): void {
+  /** The helper is gone; failure says why, null when it was ended on purpose */
+  private helperGone(child: ChildProcess, failure: string | null, requirement: string): void {
     if (this.child === child) {
       this.child = null;
       this.visible = false;
     }
-    if (failed && !this.unavailable) {
-      // Do not start it again on every tool call
-      this.unavailable = true;
-      console.error(`CoDriver: the activity border is not available. ${requirement} Tools work without it.`);
-    }
+    if (failure) this.giveUp(failure, requirement);
+  }
+
+  /** Stop trying for the rest of the session, and say why once */
+  private giveUp(reason: string, requirement: string): void {
+    if (this.unavailable) return;
+    // Do not start it again on every tool call
+    this.unavailable = true;
+    console.error(`CoDriver: the activity border is not available: ${reason}. ${requirement} Tools work without it.`);
   }
 }
 
