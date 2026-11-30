@@ -15,10 +15,12 @@
 //
 //   windows            the on-screen windows as JSON
 //   activate <name>    activates the first regular app whose name contains <name>: "focused" or "not found"
+//   selftest           checks the logic that needs no screen (run by CI): "ok" or the failures
 //
 // Queries need a fresh process: AppKit refreshes the frontmost and running apps only on turns of
 // the main run loop, which the event loop, waiting on stdin, never makes (measured on 27.2).
-// The event sequences and pauses, the window list and the activation are those of the snippets.
+// The event sequences and pauses, the window list and the activation are those of the earlier
+// swift -e snippets, except the middle click, which posted left-button types there.
 
 import AppKit
 import CoreGraphics
@@ -51,17 +53,32 @@ func point(_ parts: [Substring], _ index: Int) throws -> CGPoint {
     CGPoint(x: try number(parts, index), y: try number(parts, index + 1))
 }
 
+struct ButtonEvents {
+    let down: CGEventType
+    let up: CGEventType
+    let button: CGMouseButton
+}
+
+/// Event types and button number of a click with that button; nil for an unknown button
+func buttonEvents(_ button: Substring) -> ButtonEvents? {
+    switch button {
+    case "left": return ButtonEvents(down: .leftMouseDown, up: .leftMouseUp, button: .left)
+    case "right": return ButtonEvents(down: .rightMouseDown, up: .rightMouseUp, button: .right)
+    case "middle": return ButtonEvents(down: .otherMouseDown, up: .otherMouseUp, button: .center)
+    default: return nil
+    }
+}
+
 func click(at point: CGPoint, button: Substring, clicks: Int) throws {
-    guard ["left", "right", "middle"].contains(button) else {
+    guard let events = buttonEvents(button) else {
         throw CommandError(reason: "unknown button \(button)")
     }
     guard clicks == 1 || clicks == 2 else {
         throw CommandError(reason: "clicks must be 1 or 2")
     }
-    let mouseButton: CGMouseButton = button == "right" ? .right : button == "middle" ? .center : .left
-    // As before: a middle click posts left-button event types with the center button
-    let downType: CGEventType = button == "right" ? .rightMouseDown : .leftMouseDown
-    let upType: CGEventType = button == "right" ? .rightMouseUp : .leftMouseUp
+    let mouseButton = events.button
+    let downType = events.down
+    let upType = events.up
 
     CGWarpMouseCursorPosition(point)
     usleep(10000) // let the cursor settle
@@ -180,6 +197,28 @@ func activate(_ searchTerm: String) -> String {
     return "not found"
 }
 
+/// Checks of the parts that need no screen, run by CI: `mac_helper selftest` prints "ok" or the failures
+func selftest() -> [String] {
+    var failures: [String] = []
+    func expect(_ button: Substring, _ down: CGEventType, _ up: CGEventType, _ number: CGMouseButton) {
+        guard let events = buttonEvents(button) else {
+            failures.append("\(button) click is not known")
+            return
+        }
+        if events.down != down || events.up != up || events.button != number {
+            failures.append("\(button) click posts types \(events.down.rawValue)/\(events.up.rawValue) with button \(events.button.rawValue), expected \(down.rawValue)/\(up.rawValue) with button \(number.rawValue)")
+        }
+    }
+    expect("left", .leftMouseDown, .leftMouseUp, .left)
+    expect("right", .rightMouseDown, .rightMouseUp, .right)
+    // A middle click needs the "other" event types; with left ones it arrives as a left click
+    expect("middle", .otherMouseDown, .otherMouseUp, .center)
+    if buttonEvents("thumb") != nil {
+        failures.append("unknown button thumb is accepted")
+    }
+    return failures
+}
+
 /// Answers are one line each; nothing in them may start a second one
 func oneLine(_ text: String) -> String {
     text.components(separatedBy: CharacterSet(charactersIn: "\r\n\u{2028}\u{2029}")).joined(separator: " ")
@@ -217,8 +256,12 @@ if let query = arguments.first {
         print(windowListJSON())
     case ("activate", 2):
         print(activate(arguments[1]))
+    case ("selftest", 1):
+        let failures = selftest()
+        print(failures.isEmpty ? "ok" : failures.joined(separator: "\n"))
+        exit(failures.isEmpty ? 0 : 1)
     default:
-        FileHandle.standardError.write(Data("usage: mac_helper [windows | activate <name>]\n".utf8))
+        FileHandle.standardError.write(Data("usage: mac_helper [windows | activate <name> | selftest]\n".utf8))
         exit(2)
     }
     exit(0)
