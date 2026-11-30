@@ -16,6 +16,9 @@ import type { ActiveWindow, WindowInfo } from '../types/index.js';
 
 const execFileAsync = promisify(execFile);
 
+/** The helper answers "active" in well under 1 ms; this only catches a stuck one */
+const IDLE_LOOKUP_TIMEOUT_MS = 2_000;
+
 /** Extents as [left, right, top, bottom], the order of _NET_FRAME_EXTENTS */
 type Extents = [number, number, number, number];
 
@@ -77,9 +80,16 @@ export class WindowManager {
    * The window that receives keyboard input, or null if none is active.
    * Cheap on Linux (two xdotool calls) and Windows (one helper command, well under 1 ms);
    * macOS lists all windows to find it.
+   * ifIdle: on Windows, fail at once unless the helper can answer right away (see WinHelper.isIdle).
    */
-  async getActiveWindow(): Promise<ActiveWindow | null> {
+  async getActiveWindow({ ifIdle = false }: { ifIdle?: boolean } = {}): Promise<ActiveWindow | null> {
     if (process.platform === 'win32') {
+      if (ifIdle) {
+        // Only when it can answer at once: never wait for a start or a long UI Automation read,
+        // and never start a helper that might not start
+        if (!winHelper.isIdle()) throw new Error('The Windows helper is not idle.');
+        return JSON.parse(await winHelper.request('active', [], IDLE_LOOKUP_TIMEOUT_MS)) as ActiveWindow | null;
+      }
       // Same result as the focused entry of listWindows: visible and titled, or null
       return JSON.parse(await winHelper.request('active')) as ActiveWindow | null;
     }

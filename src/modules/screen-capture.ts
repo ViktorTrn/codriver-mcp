@@ -131,9 +131,17 @@ export class ScreenCapture {
       }
 
       const imgPath = join(tmpdir(), `codriver_screenshot_${Date.now()}.png`);
-      await captureWindows(imgPath, deviceName);
-      buffer = readFileSync(imgPath);
-      unlinkSync(imgPath);
+      try {
+        await captureWindows(imgPath, deviceName);
+        buffer = readFileSync(imgPath);
+      } finally {
+        // Also after a failed or timed-out capture: a partial file may hold screen content
+        try {
+          unlinkSync(imgPath);
+        } catch {
+          // Never written
+        }
+      }
     } else if (process.platform === 'linux') {
       assertX11();
       // Without screen or windowTitle screenshot-desktop captures the primary output

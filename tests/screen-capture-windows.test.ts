@@ -42,7 +42,7 @@ vi.mock('sharp', () => ({
 }));
 
 import { execFile, execFileSync } from 'node:child_process';
-import { writeFileSync } from 'node:fs';
+import { unlinkSync, writeFileSync } from 'node:fs';
 import { windowManager } from '../src/modules/window-manager.js';
 import { winHelper } from '../src/modules/win-helper.js';
 import { ScreenCapture } from '../src/modules/screen-capture.js';
@@ -209,6 +209,17 @@ describe('ScreenCapture on Windows', () => {
       mockHelper('not found');
 
       await expect(capture.capture({ screen: 0 })).rejects.toThrow('Failed to capture display');
+    });
+
+    it('should remove the capture file also when the capture fails, it may hold screen content', async () => {
+      mockRequest.mockImplementation(async (command: string) => {
+        if (command === 'monitors') return MONITORS;
+        throw new Error('CoDriver: the Windows helper did not answer "capture".');
+      });
+
+      await expect(capture.capture({ screen: 0 })).rejects.toThrow('did not answer');
+
+      expect(unlinkSync).toHaveBeenCalledWith(captureCall().path);
     });
   });
 

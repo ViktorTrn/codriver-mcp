@@ -51,10 +51,14 @@ export function createServer({ indicator }: ServerOptions = {}): McpServer {
   // desktop_type compares against it to notice focus that moved without CoDriver's doing.
   let lastActiveWindow: ActiveWindow | null | undefined;
 
-  /** Active window, or undefined if it cannot be determined; never fails the calling tool */
-  async function lookUpActiveWindow(): Promise<ActiveWindow | null | undefined> {
+  /**
+   * Active window, or undefined if it cannot be determined; never fails the calling tool.
+   * required: wait for the answer (expectWindow depends on it). Otherwise the lookup only adds
+   * information, so on Windows it is skipped unless the helper can answer at once.
+   */
+  async function lookUpActiveWindow(required = false): Promise<ActiveWindow | null | undefined> {
     try {
-      return await windowManager.getActiveWindow();
+      return await windowManager.getActiveWindow({ ifIdle: !required });
     } catch {
       return undefined;
     }
@@ -264,7 +268,7 @@ export function createServer({ indicator }: ServerOptions = {}): McpServer {
 
       // Where the lookup is not cheap (macOS lists all windows), only on request
       const checkWindow = tracksActiveWindow() || expectWindow !== undefined;
-      const before = checkWindow ? await lookUpActiveWindow() : undefined;
+      const before = checkWindow ? await lookUpActiveWindow(expectWindow !== undefined) : undefined;
 
       if (expectWindow !== undefined) {
         const title = before?.title;

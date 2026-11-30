@@ -501,6 +501,14 @@ describe('AccessibilityReader', () => {
         expect(allRoles).toContain('textfield');
       });
 
+      it('should pass a whole depth, as the schema allows fractions', async () => {
+        mockUiaResponse([]);
+
+        await reader.readUI({ depth: 2.5 });
+
+        expect(mockRequest).toHaveBeenCalledWith('uia', ['', '2'], 60000);
+      });
+
       it('should pass the window title on as it is', async () => {
         mockUiaResponse([]);
 

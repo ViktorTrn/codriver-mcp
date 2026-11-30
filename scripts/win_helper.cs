@@ -48,6 +48,8 @@ public static class CoDriverWinHelper {
     [DllImport("user32.dll")]
     static extern bool IsIconic(IntPtr hWnd);
     [DllImport("user32.dll")]
+    static extern IntPtr GetAncestor(IntPtr hWnd, uint flags);
+    [DllImport("user32.dll")]
     static extern bool BringWindowToTop(IntPtr hWnd);
     [DllImport("user32.dll")]
     static extern bool AttachThreadInput(uint attach, uint attachTo, bool doAttach);
@@ -75,6 +77,7 @@ public static class CoDriverWinHelper {
     }
 
     const uint MONITORINFOF_PRIMARY = 1;
+    const uint GA_ROOTOWNER = 3;
     const int SW_RESTORE = 9;
     static readonly IntPtr DPI_UNAWARE = new IntPtr(-1);
     static readonly IntPtr DPI_PER_MONITOR_AWARE = new IntPtr(-3);
@@ -94,7 +97,7 @@ public static class CoDriverWinHelper {
             try {
                 answer = "ok " + Execute(line.Split(' '));
             } catch (Exception e) {
-                answer = "error " + OneLine(e is ArgumentException ? e.Message : e.GetType().Name + ": " + e.Message);
+                answer = "error " + OneLine(e is ProtocolException ? e.Message : e.GetType().Name + ": " + e.Message);
             }
             output.WriteLine(answer);
         }
@@ -121,12 +124,17 @@ public static class CoDriverWinHelper {
                 Unaware();
                 return ReadTree(Arg(parts, 1), int.Parse(Arg(parts, 2), CultureInfo.InvariantCulture));
             default:
-                throw new ArgumentException("unknown command " + parts[0]);
+                throw new ProtocolException("unknown command " + parts[0]);
         }
     }
 
+    /// A malformed command; reported by its message alone, other errors also by their type
+    class ProtocolException : Exception {
+        public ProtocolException(string message) : base(message) { }
+    }
+
     static string Arg(string[] parts, int index) {
-        if (index >= parts.Length) throw new ArgumentException(parts[0] + " needs " + index + " argument(s)");
+        if (index >= parts.Length) throw new ProtocolException(parts[0] + " needs " + index + " argument(s)");
         return Encoding.UTF8.GetString(Convert.FromBase64String(parts[index]));
     }
 
@@ -248,10 +256,17 @@ public static class CoDriverWinHelper {
     /// may be no foreground window at all
     static bool WaitForForeground(IntPtr target) {
         for (int waited = 0; ; waited += 10) {
-            if (GetForegroundWindow() == target) return true;
+            if (InFront(target)) return true;
             if (waited >= 500) return false;
             Thread.Sleep(10);
         }
+    }
+
+    /// The target is in front, or a window it owns: a modal dialog, or the main form of a
+    /// Delphi program, whose owner is the application window Process.MainWindowHandle names
+    static bool InFront(IntPtr target) {
+        IntPtr foreground = GetForegroundWindow();
+        return foreground == target || (foreground != IntPtr.Zero && GetAncestor(foreground, GA_ROOTOWNER) == target);
     }
 
     // --- Monitors and capture ---
@@ -314,7 +329,10 @@ public static class CoDriverWinHelper {
     static string ReadTree(string windowTitle, int maxDepth) {
         AutomationElement root = null;
         if (windowTitle.Length == 0) {
-            root = AutomationElement.FromHandle(GetForegroundWindow());
+            // None while the foreground changes or the desktop is locked: an empty tree, not an error
+            IntPtr foreground = GetForegroundWindow();
+            if (foreground == IntPtr.Zero) return "[]";
+            root = AutomationElement.FromHandle(foreground);
         } else {
             var windows = AutomationElement.RootElement.FindAll(TreeScope.Children, Condition.TrueCondition);
             foreach (AutomationElement window in windows) {

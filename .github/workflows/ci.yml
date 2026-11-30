@@ -48,14 +48,15 @@ jobs:
           test "$(printf 'bogus\n' | "$RUNNER_TEMP/mac_helper")" = "error unknown command bogus"
           "$RUNNER_TEMP/mac_helper" windows | node -e "JSON.parse(require('fs').readFileSync(0, 'utf8'))"
 
-      # Likewise, Add-Type compiles the Windows helpers' C# only at run time. With empty stdin the
-      # border helper compiles, starts and ends at once, without showing anything; the window,
-      # screen and UI Automation helper is started as the server starts it and asked once.
+      # Likewise, Add-Type compiles the Windows helpers' C# only at run time. Both are started the
+      # way the server starts them: the border helper's text as a -Command argument, so with empty
+      # stdin it compiles, starts and ends at once without showing anything; the window, screen
+      # and UI Automation helper through win-helper.ts, asked once.
       - name: Check Windows helpers
         if: runner.os == 'Windows' && matrix.node == 24
         shell: pwsh
         run: |
-          '' | powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/activity_overlay.ps1
+          node --input-type=module -e "import { spawnSync } from 'node:child_process'; import { readFileSync } from 'node:fs'; import { PS_FLAGS } from './dist/modules/powershell.js'; const run = spawnSync('powershell', [...PS_FLAGS, readFileSync('scripts/activity_overlay.ps1', 'utf8')], { input: '', windowsHide: true }); if (run.status !== 0) { console.error(String(run.stderr)); process.exit(1); } console.log('Border helper starts and ends');"
           if ($LASTEXITCODE -ne 0) { exit 1 }
           node --input-type=module -e "import { winHelper } from './dist/modules/win-helper.js'; for (const command of ['windows', 'active', 'monitors']) JSON.parse(await winHelper.request(command)); await winHelper.request('bogus').then(() => { throw new Error('bogus was accepted'); }, (error) => { if (!error.message.includes('unknown command bogus')) throw error; }); console.log('Windows helper answers'); process.exit(0);"
           if ($LASTEXITCODE -ne 0) { exit 1 }

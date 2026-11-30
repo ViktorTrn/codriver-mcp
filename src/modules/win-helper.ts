@@ -14,7 +14,7 @@ import type { ChildProcessByStdio } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import type { Readable, Writable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
-import { PS_FLAGS, escapePowerShell } from './powershell.js';
+import { PS_FLAGS, PS_UTF8_OUTPUT, escapePowerShell } from './powershell.js';
 
 const SOURCE = fileURLToPath(new URL('../../scripts/win_helper.cs', import.meta.url));
 
@@ -23,7 +23,7 @@ const SOURCE = fileURLToPath(new URL('../../scripts/win_helper.cs', import.meta.
  * file would be subject to the execution policy, and the source would not fit the 32,767
  * characters of a Windows command line.
  */
-const BOOTSTRAP = [
+const BOOTSTRAP = PS_UTF8_OUTPUT + [
   "$ErrorActionPreference = 'Stop'",
   'Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes',
   `Add-Type -TypeDefinition ([IO.File]::ReadAllText('${escapePowerShell(SOURCE)}')) ` +
@@ -75,6 +75,8 @@ export class WinHelper {
   private pending: Pending | null = null;
   /** Commands run one after another, so each one's timeout starts when it is written */
   private queue: Promise<unknown> = Promise.resolve();
+  /** Commands queued or running */
+  private queued = 0;
 
   /** Start and compile in the background at server start, so the first tool call does not wait */
   prepare(): void {
@@ -83,10 +85,22 @@ export class WinHelper {
     this.helper().catch(() => {});
   }
 
+  /**
+   * Whether the helper is running and has nothing to do, so a command would be answered at once.
+   * Lookups that only add information (the active window around input) ask first, instead of
+   * waiting for a start or a long UI Automation read, or starting a helper that cannot start.
+   */
+  isIdle(): boolean {
+    return this.child !== null && this.starting === null && this.queued === 0;
+  }
+
   /** Run one command in the helper and return what its answer carries after "ok" */
   request(command: string, args: string[] = [], timeoutMs: number = DEFAULT_TIMEOUT_MS): Promise<string> {
     const line = [command, ...args.map(encode)].join(' ');
-    const result = this.queue.then(() => this.write(command, line, timeoutMs));
+    this.queued++;
+    const result = this.queue
+      .then(() => this.write(command, line, timeoutMs))
+      .finally(() => this.queued--);
     this.queue = result.catch(() => {});
     return result;
   }
@@ -105,7 +119,14 @@ export class WinHelper {
 
   /** The running helper, started on first use */
   private helper(): Promise<Helper> {
-    this.started ??= this.start();
+    if (!this.started) {
+      const started = this.start();
+      this.started = started;
+      // Whatever made it fail (spawn throws for EPERM, for one), the next command tries again
+      started.catch(() => {
+        if (this.started === started) this.started = null;
+      });
+    }
     return this.started;
   }
 
@@ -169,12 +190,15 @@ export class WinHelper {
 
     const pending = this.pending;
     if (!pending) return;
+    const ok = line === 'ok' || line.startsWith('ok ');
+    // Anything else on stdout (a native component printing) would shift every later answer
+    if (!ok && !line.startsWith('error ')) return;
     this.pending = null;
     clearTimeout(pending.timer);
-    if (line === 'ok' || line.startsWith('ok ')) {
+    if (ok) {
       pending.resolve(line.slice(3));
     } else {
-      pending.reject(new Error(`CoDriver: ${line.replace(/^error /, '')}`));
+      pending.reject(new Error(`CoDriver: ${line.slice('error '.length)}`));
     }
   }
 

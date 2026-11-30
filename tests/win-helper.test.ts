@@ -10,7 +10,7 @@ import { spawn } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { WinHelper } from '../src/modules/win-helper.js';
-import { PS_FLAGS } from '../src/modules/powershell.js';
+import { PS_FLAGS, PS_UTF8_OUTPUT } from '../src/modules/powershell.js';
 
 const mockSpawn = vi.mocked(spawn);
 
@@ -94,6 +94,8 @@ describe('WinHelper', () => {
       // execution policy applies, and the command line stays short
       expect(bootstrap).toMatch(/ReadAllText\('[^']*scripts[\\/]win_helper\.cs'\)/);
       expect(bootstrap).toContain('[CoDriverWinHelper]::Run()');
+      // Windows PowerShell 5.1 would write start errors in the OEM code page, umlauts garbled
+      expect(bootstrap.startsWith(PS_UTF8_OUTPUT)).toBe(true);
       expect(options).toEqual(expect.objectContaining({ windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] }));
     });
 
@@ -164,6 +166,53 @@ describe('WinHelper', () => {
       helpers[0]!.emit('error', Object.assign(new Error('spawn powershell ENOENT'), { code: 'ENOENT' }));
 
       await expect(failing).rejects.toThrow('ENOENT');
+    });
+
+    it('should try again after spawn itself threw, as it does for EPERM', async () => {
+      const helpers = fakeHelpers();
+      mockSpawn.mockImplementationOnce(() => {
+        throw Object.assign(new Error('spawn EPERM'), { code: 'EPERM' });
+      });
+      const win = new WinHelper();
+
+      await expect(win.request('windows')).rejects.toThrow('EPERM');
+
+      const next = win.request('windows');
+      await ready(helpers, 0);
+      await received(helpers, 0, ['windows']);
+      helpers[0]!.answer('ok []');
+      await expect(next).resolves.toBe('[]');
+    });
+
+    describe('isIdle', () => {
+      it('should be idle only while the helper is ready and no command is queued or running', async () => {
+        const helpers = fakeHelpers();
+        const win = new WinHelper();
+        expect(win.isIdle()).toBe(false);
+
+        const done = win.request('windows');
+        await vi.waitFor(() => expect(helpers).toHaveLength(1));
+        expect(win.isIdle()).toBe(false); // starting
+        await ready(helpers);
+        await received(helpers, 0, ['windows']);
+        expect(win.isIdle()).toBe(false); // running
+        helpers[0]!.answer('ok []');
+        await done;
+
+        expect(win.isIdle()).toBe(true);
+      });
+
+      it('should not be idle after the helper ended', async () => {
+        const helpers = fakeHelpers();
+        const win = new WinHelper();
+        win.prepare();
+        await ready(helpers);
+        await vi.waitFor(() => expect(win.isIdle()).toBe(true));
+
+        helpers[0]!.emit('exit', 1, null);
+
+        expect(win.isIdle()).toBe(false);
+      });
     });
 
     describe('prepare', () => {
@@ -239,6 +288,18 @@ describe('WinHelper', () => {
       expect(helpers[0]!.stdin.write).toHaveBeenCalledWith(`capture ${b64('C:\\Temp\\shot.png')} \n`);
       helpers[0]!.answer('ok captured');
       await done;
+    });
+
+    it('should ignore stray lines that are no answer, so answers never shift to the next command', async () => {
+      const helpers = fakeHelpers();
+
+      const done = new WinHelper().request('uia', ['', '3']);
+      await ready(helpers);
+      await vi.waitFor(() => expect(helpers[0]!.commands).toHaveLength(1));
+      helpers[0]!.answer('some line a native component printed');
+      helpers[0]!.answer('ok []');
+
+      await expect(done).resolves.toBe('[]');
     });
 
     it('should reject with the reason the helper gives', async () => {

@@ -93,6 +93,26 @@ describe('desktop_type active window check', () => {
       expect(inputController.type).toHaveBeenCalled();
     });
 
+    it('should look up the active window around input only where that is cheap right now', async () => {
+      const call = await connect();
+      mockActive.mockResolvedValue(DIALOG);
+
+      await call('desktop_key', { key: 'enter' });
+      await call('desktop_type', { text: 'hello' });
+
+      // Never waits for a helper that is starting or busy: tracking only adds information
+      for (const [options] of mockActive.mock.calls) expect(options).toEqual({ ifIdle: true });
+    });
+
+    it('should wait for the active window when expectWindow depends on it', async () => {
+      const call = await connect();
+      mockActive.mockResolvedValue(DIALOG);
+
+      await call('desktop_type', { text: 'hello', expectWindow: 'Tastenkürzel' });
+
+      expect(mockActive.mock.calls[0]).toEqual([{ ifIdle: false }]);
+    });
+
     it('should not note a change on the first action of a session', async () => {
       const call = await connect();
       mockActive.mockResolvedValue(DIALOG);

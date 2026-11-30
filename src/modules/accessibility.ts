@@ -217,7 +217,9 @@ export class AccessibilityReader {
   private async readTreeUIA(windowTitle: string | undefined, maxDepth: number): Promise<RawUIElement[]> {
     try {
       // System.Windows.Automation in the Windows helper; the title goes in as an argument
-      const json = await winHelper.request('uia', [windowTitle ?? '', String(maxDepth)], UIA_TIMEOUT_MS);
+      // The schema allows a fractional depth; the helper reads a whole number
+      const depth = String(Math.trunc(maxDepth));
+      const json = await winHelper.request('uia', [windowTitle ?? '', depth], UIA_TIMEOUT_MS);
       return JSON.parse(json) as RawUIElement[];
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
