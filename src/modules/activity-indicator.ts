@@ -3,8 +3,10 @@
  * Shows the user that CoDriver is working on the desktop, so they do not get in its way:
  * a bluish glow along the screen edges, from the first tool call until a while after the last.
  *
- * Linux (X11): a GTK helper (scripts/activity_overlay.py) draws the border; this module
- * tells it over stdin when to show and hide. Other platforms: no indicator yet.
+ * A helper process draws the border; this module tells it over stdin when to show and hide:
+ *   macOS:       AppKit, scripts/activity_overlay.swift (run by the Swift interpreter)
+ *   Linux (X11): GTK 3, scripts/activity_overlay.py
+ * Windows: no indicator yet.
  *
  * The indicator is a courtesy, never a requirement: whatever goes wrong here, tools keep working.
  */
@@ -14,7 +16,44 @@ import type { ChildProcess } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { assertX11 } from './linux.js';
 
-const OVERLAY_SCRIPT = fileURLToPath(new URL('../../scripts/activity_overlay.py', import.meta.url));
+const scriptPath = (name: string): string =>
+  fileURLToPath(new URL(`../../scripts/${name}`, import.meta.url));
+
+/** How to start the overlay helper on this platform */
+interface HelperLaunch {
+  command: string;
+  args: string[];
+  env?: NodeJS.ProcessEnv;
+  /** What the helper needs, for the message when it cannot run */
+  requirement: string;
+}
+
+/** The overlay helper for the current platform, or null where there is none */
+function helperLaunch(): HelperLaunch | null {
+  switch (process.platform) {
+    case 'darwin':
+      return {
+        command: 'swift',
+        args: [scriptPath('activity_overlay.swift')],
+        requirement: 'It needs the Swift toolchain (xcode-select --install).',
+      };
+    case 'linux':
+      try {
+        assertX11();
+      } catch {
+        return null;
+      }
+      return {
+        command: 'python3',
+        args: [scriptPath('activity_overlay.py')],
+        // Keep the helper out of the accessibility tree that desktop_read_ui reads
+        env: { ...process.env, NO_AT_BRIDGE: '1' },
+        requirement: 'It needs python3 with GTK 3 (sudo apt install python3-gi gir1.2-gtk-3.0).',
+      };
+    default:
+      return null;
+  }
+}
 
 /**
  * How long the border stays after the last tool call. Claude thinks for several seconds
@@ -75,22 +114,20 @@ export class ActivityIndicator {
   /** The running helper, started on first use; null where there is none */
   private helper(): ChildProcess | null {
     if (this.child) return this.child;
-    if (this.unavailable || process.platform !== 'linux') return null;
-    try {
-      assertX11();
-    } catch {
+    if (this.unavailable) return null;
+    const launch = helperLaunch();
+    if (!launch) {
       this.unavailable = true;
       return null;
     }
 
-    const child = spawn('python3', [OVERLAY_SCRIPT], {
+    const child = spawn(launch.command, launch.args, {
       stdio: ['pipe', 'ignore', 'ignore'],
-      // Keep the helper out of the accessibility tree that desktop_read_ui reads
-      env: { ...process.env, NO_AT_BRIDGE: '1' },
+      ...(launch.env ? { env: launch.env } : {}),
     });
-    child.once('error', () => this.helperGone(child, true));
+    child.once('error', () => this.helperGone(child, true, launch.requirement));
     // Exit code null: ended by a signal (dispose, session shutdown), not a failure
-    child.once('exit', (code) => this.helperGone(child, code !== null && code !== 0));
+    child.once('exit', (code) => this.helperGone(child, code !== null && code !== 0, launch.requirement));
     // The helper may exit while a command is on its way
     child.stdin?.on('error', () => {});
     // The helper ends itself when our end of the pipe closes; it must not keep us alive
@@ -100,7 +137,7 @@ export class ActivityIndicator {
     return child;
   }
 
-  private helperGone(child: ChildProcess, failed: boolean): void {
+  private helperGone(child: ChildProcess, failed: boolean, requirement: string): void {
     if (this.child === child) {
       this.child = null;
       this.visible = false;
@@ -108,10 +145,7 @@ export class ActivityIndicator {
     if (failed && !this.unavailable) {
       // Do not start it again on every tool call
       this.unavailable = true;
-      console.error(
-        'CoDriver: the activity border is not available. It needs python3 with GTK 3 ' +
-        '(sudo apt install python3-gi gir1.2-gtk-3.0). Tools work without it.'
-      );
+      console.error(`CoDriver: the activity border is not available. ${requirement} Tools work without it.`);
     }
   }
 }

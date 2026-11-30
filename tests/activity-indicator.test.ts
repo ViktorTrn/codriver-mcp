@@ -199,6 +199,48 @@ describe('ActivityIndicator', () => {
     });
   });
 
+  describe('macOS', () => {
+    beforeEach(() => {
+      vi.stubGlobal('process', { ...process, platform: 'darwin' });
+    });
+
+    it('should start the Swift overlay helper and show the border on the first tool call', () => {
+      const helpers = fakeHelpers();
+
+      new ActivityIndicator().begin();
+
+      expect(mockSpawn).toHaveBeenCalledTimes(1);
+      const [cmd, args] = mockSpawn.mock.calls[0]!;
+      expect(cmd).toBe('swift');
+      expect((args as string[])[0]).toMatch(/scripts[\\/]activity_overlay\.swift$/);
+      expect(helpers[0]!.commands).toEqual(['show']);
+    });
+
+    it('should hide the border after the idle time', () => {
+      const helpers = fakeHelpers();
+      const indicator = new ActivityIndicator(5000);
+
+      indicator.begin();
+      indicator.end();
+      vi.advanceTimersByTime(5000);
+
+      expect(helpers[0]!.commands).toEqual(['show', 'hide']);
+    });
+
+    it('should give up quietly when Swift is missing, and point to the Command Line Tools', () => {
+      const helpers = fakeHelpers();
+      const indicator = new ActivityIndicator();
+
+      indicator.begin();
+      helpers[0]!.emit('exit', 1, null);
+      indicator.begin();
+
+      expect(mockSpawn).toHaveBeenCalledTimes(1);
+      expect(console.error).toHaveBeenCalledTimes(1);
+      expect(vi.mocked(console.error).mock.calls[0]![0]).toContain('xcode-select --install');
+    });
+  });
+
   it('should do nothing in a Wayland session', () => {
     stubLinux('wayland');
     const indicator = new ActivityIndicator();
@@ -209,8 +251,8 @@ describe('ActivityIndicator', () => {
     expect(mockSpawn).not.toHaveBeenCalled();
   });
 
-  it.each(['darwin', 'win32'])('should do nothing on %s', (platform) => {
-    vi.stubGlobal('process', { ...process, platform });
+  it('should do nothing on Windows', () => {
+    vi.stubGlobal('process', { ...process, platform: 'win32' });
     const indicator = new ActivityIndicator();
 
     indicator.begin();

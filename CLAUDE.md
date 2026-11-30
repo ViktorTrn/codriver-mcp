@@ -23,8 +23,14 @@ CoDriver MCP Server (macOS / Windows / Linux X11)
   +-- AccessibilityReader - JXA/osascript (macOS) | PowerShell+UIA (Windows) | pyatspi helper script (Linux)
   +-- AppLauncher         - AppleScript (macOS) | PowerShell (Windows) | gtk-launch+pgrep+wmctrl (Linux)
   +-- OCR Engine          - tesseract.js (cross-platform)
-  +-- ActivityIndicator   - GTK overlay helper, blue border while tools run (Linux only)
+  +-- ActivityIndicator   - blue border while tools run: AppKit helper (macOS) | GTK helper (Linux)
 ```
+
+### macOS notes
+
+- The activity border helper (`scripts/activity_overlay.swift`) runs with activation policy `.prohibited`. Never `.accessory`: switching to it makes macOS activate the helper, so it takes the keyboard focus and becomes the frontmost app (measured on macOS 27.2), which breaks `desktop_type` and the `[*]` in `desktop_windows`.
+- Its windows have `sharingType = .none`, so `screencapture` leaves the border out of screenshots (measured: with `.readOnly` it shows up). Level `.screenSaver` (1000) keeps it out of `desktop_windows`, which lists layer 0 only.
+- Overlay experiments do not work inside the Claude Code Bash sandbox: it blocks the WindowServer connection, so windows never appear and `CGWindowListCopyWindowInfo` returns nothing.
 
 ### Linux (X11) notes
 
@@ -32,7 +38,7 @@ CoDriver MCP Server (macOS / Windows / Linux X11)
 - Window geometry comes from `xwininfo`/`xprop`, never from `wmctrl -G` or `xdotool getwindowgeometry`: both add the frame offset twice.
 - Text is typed with `xdotool type` (stdin), not robotjs: robotjs assumes a US layout on X11 (`@` becomes `q` on a German keyboard).
 - robotjs scrolls horizontally with the opposite sign on X11; `InputController.scroll` compensates.
-- `scripts/atspi_tree.py` and `scripts/activity_overlay.py` are shipped in the npm package (`files`) and resolved relative to `src/modules` / `dist/modules`.
+- `scripts/atspi_tree.py`, `scripts/activity_overlay.py` and (macOS) `scripts/activity_overlay.swift` are shipped in the npm package (`files`) and resolved relative to `src/modules` / `dist/modules`.
 - The activity border (`activity-indicator.ts`) is created in `index.ts` and passed to `createServer`; tests call `createServer()` without it, so no overlay appears during test runs. It consists of override-redirect windows, so it never shows up in `wmctrl` listings or as the active window.
 
 ### Tech Stack
@@ -64,7 +70,7 @@ src/
     powershell.ts             # Shared helpers for the Windows implementations
     linux.ts                  # Shared helpers for the Linux implementations (X11 check, tool runner)
     ocr-engine.ts             # Tesseract wrapper (Phase 4)
-    activity-indicator.ts     # Blue screen border while tools run (starts scripts/activity_overlay.py)
+    activity-indicator.ts     # Blue screen border while tools run (starts scripts/activity_overlay.swift / .py)
   transport/                  # MCP transport layers
     websocket.ts              # Remote WebSocket transport (Phase 3)
   types/
@@ -73,6 +79,7 @@ src/
 scripts/
   atspi_tree.py               # Linux: dumps the AT-SPI accessibility tree as JSON (pyatspi)
   activity_overlay.py         # Linux: draws the activity border (GTK 3), controlled over stdin
+  activity_overlay.swift      # macOS: draws the activity border (AppKit), same stdin protocol
 tests/                        # Test files (vitest)
   helpers/linux.ts            # Fake Linux session + shell commands routed by name
   screen-capture.test.ts      # ScreenCapture tests

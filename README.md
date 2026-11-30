@@ -85,22 +85,6 @@ If one of them is missing, the affected tool answers with the package to install
 injection, so every tool rejects a Wayland session with an error. Choose an X11 session at the
 login screen (e.g. "Cinnamon" instead of "Cinnamon on Wayland").
 
-#### Activity border
-
-While CoDriver is working, a bluish glow runs along the edges of the screen, so you can see
-that the desktop is in use and keep your hands off mouse and keyboard. It appears with the
-first tool call and stays until 15 seconds after the last one. Clicks pass through it, it never
-takes the focus, and it is visible in the screenshots CoDriver takes.
-
-The border needs `python3-gi` and `gir1.2-gtk-3.0` (both part of a standard Mint/Ubuntu desktop);
-without them, or without a compositor's transparency, CoDriver works as before (no border, or a
-thin solid one). Linux only for now.
-
-| Variable | Effect |
-|----------|--------|
-| `CODRIVER_INDICATOR=off` | Disable the border |
-| `CODRIVER_INDICATOR_IDLE_MS=5000` | Keep it for 5 seconds after the last tool call instead of 15 |
-
 Notes:
 
 - **Accessibility** works out of the box for GTK applications. Qt applications need
@@ -115,6 +99,28 @@ Notes:
 - **`desktop_launch`** accepts the name from the application menu, a desktop file ID
   (`org.gnome.Calculator`) or an executable name. `quit` closes the application's windows like
   the close button does, so it can still ask to save.
+
+### Activity border
+
+While CoDriver is working, a bluish glow runs along the edges of the screen, so you can see
+that the desktop is in use and keep your hands off mouse and keyboard. It appears with the
+first tool call and stays until 15 seconds after the last one. Clicks pass through it and it
+never takes the focus.
+
+| Platform | Drawn by | Needs | In CoDriver's screenshots |
+|----------|----------|-------|---------------------------|
+| macOS | `scripts/activity_overlay.swift` (AppKit) | The Swift toolchain (`xcode-select --install`), which CoDriver's mouse control needs anyway | No, the border is marked as not capturable |
+| Linux (X11) | `scripts/activity_overlay.py` (GTK 3) | `python3-gi` and `gir1.2-gtk-3.0`, both part of a standard Mint/Ubuntu desktop | Yes |
+| Windows | Not available yet | | |
+
+Without its requirements, or on Linux without a compositor's transparency, CoDriver works as
+before (no border, or a thin solid one). On macOS the first border of a session appears after a
+few seconds, while Swift compiles the helper.
+
+| Variable | Effect |
+|----------|--------|
+| `CODRIVER_INDICATOR=off` | Disable the border |
+| `CODRIVER_INDICATOR_IDLE_MS=5000` | Keep it for 5 seconds after the last tool call instead of 15 |
 
 ### Installation
 
