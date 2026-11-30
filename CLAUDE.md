@@ -30,6 +30,7 @@ CoDriver MCP Server (macOS / Windows / Linux X11)
 
 - The activity border helper (`scripts/activity_overlay.swift`) runs with activation policy `.prohibited`. Never `.accessory`: switching to it makes macOS activate the helper, so it takes the keyboard focus and becomes the frontmost app (measured on macOS 27.2), which breaks `desktop_type` and the `[*]` in `desktop_windows`.
 - Its windows have `sharingType = .none`, so `screencapture` leaves the border out of screenshots (measured: with `.readOnly` it shows up). Level `.screenSaver` (1000) keeps it out of `desktop_windows`, which lists layer 0 only.
+- `desktop_key` sends arrow keys through Swift/CGEvent with the NumericPad and SecondaryFn flags a physical arrow key carries; robotjs sets the modifiers only, and system shortcuts such as ctrl+left/right (switch Space) then ignore the key (measured on macOS 27.2). Other keys stay on robotjs; add one to `MAC_FLAGGED_KEYS` only after measuring it.
 - Overlay experiments do not work inside the Claude Code Bash sandbox: it blocks the WindowServer connection, so windows never appear and `CGWindowListCopyWindowInfo` returns nothing.
 
 ### Linux (X11) notes

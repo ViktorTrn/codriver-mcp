@@ -213,6 +213,66 @@ describe('InputController', () => {
 
       expect(robot.keyTap).not.toHaveBeenCalled();
     });
+
+    it('should press arrow keys via robotjs outside macOS', async () => {
+      await controller.key({ key: 'ctrl+left' });
+
+      expect(robot.keyTap).toHaveBeenCalledWith('left', ['control']);
+      expect(mockExecFile).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('key (macOS)', () => {
+    // CGEventFlags: control 0x40000, shift 0x20000, command 0x100000,
+    // numeric pad 0x200000, secondary fn 0x800000
+    const swiftScript = () => (mockExecFile.mock.calls[0]![1] as string[])[1]!;
+
+    beforeEach(() => {
+      vi.stubGlobal('process', { ...process, platform: 'darwin' });
+    });
+
+    afterEach(() => {
+      vi.unstubAllGlobals();
+    });
+
+    it('should send arrow keys with the flags of a physical arrow key, so system shortcuts fire', async () => {
+      await controller.key({ key: 'ctrl+left' });
+
+      expect(robot.keyTap).not.toHaveBeenCalled();
+      expect(mockExecFile).toHaveBeenCalledWith('swift', ['-e', expect.any(String)], expect.anything(), expect.any(Function));
+      expect(swiftScript()).toContain('virtualKey: 123');
+      expect(swiftScript()).toContain(`rawValue: ${0x40000 | 0x200000 | 0x800000}`);
+    });
+
+    it('should combine several modifiers with the arrow key flags', async () => {
+      await controller.key({ key: 'cmd+shift+up' });
+
+      expect(swiftScript()).toContain('virtualKey: 126');
+      expect(swiftScript()).toContain(`rawValue: ${0x100000 | 0x20000 | 0x200000 | 0x800000}`);
+    });
+
+    it('should repeat an arrow key within a single Swift call', async () => {
+      await controller.key({ key: 'down', repeat: 3 });
+
+      expect(mockExecFile).toHaveBeenCalledTimes(1);
+      expect(swiftScript()).toContain('virtualKey: 125');
+      expect(swiftScript()).toContain(`rawValue: ${0x200000 | 0x800000}`);
+      expect(swiftScript()).toContain('0..<3');
+    });
+
+    it('should give the Swift call time for the largest repeat count (100 presses at 70 ms)', async () => {
+      await controller.key({ key: 'right', repeat: 100 });
+
+      const options = mockExecFile.mock.calls[0]![2] as { timeout: number };
+      expect(options.timeout).toBeGreaterThanOrEqual(10000 + 100 * 70);
+    });
+
+    it('should press other keys via robotjs as before', async () => {
+      await controller.key({ key: 'ctrl+c' });
+
+      expect(robot.keyTap).toHaveBeenCalledWith('c', ['control']);
+      expect(mockExecFile).not.toHaveBeenCalled();
+    });
   });
 
   describe('scroll (macOS - Swift/CGEvent)', () => {

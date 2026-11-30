@@ -3,7 +3,8 @@
  * Mouse: Swift/CGEvent on macOS (robotjs moveMouse broken on Sequoia), robotjs on Windows
  *        and Linux (X11, via the XTest extension)
  * Keyboard: robotjs (cross-platform); text on Linux is typed with xdotool, because robotjs
- *        assumes a US keyboard layout there
+ *        assumes a US keyboard layout there; arrow keys on macOS go through Swift/CGEvent,
+ *        because robotjs leaves out the device flags that system shortcuts check
  */
 
 import robot from '@jitsi/robotjs';
@@ -77,6 +78,36 @@ const NATIVE_KEYS = new Set([
   'numpad_5', 'numpad_6', 'numpad_7', 'numpad_8', 'numpad_9',
 ]);
 
+/** CGEventFlags bits, as in CoreGraphics' CGEventTypes.h */
+const CG_FLAG = {
+  shift: 0x20000,
+  control: 0x40000,
+  alt: 0x80000,
+  command: 0x100000,
+  numericPad: 0x200000,
+  secondaryFn: 0x800000,
+} as const;
+
+/**
+ * macOS keys whose physical events carry device flags that robotjs leaves out (it sets the
+ * modifiers only). Without them, system shortcuts such as ctrl+left/right (switch Space) ignore
+ * the key; a CGEvent with the flags of a real arrow key switches at once (measured on macOS 27.2).
+ * Other keys are added here only once their behaviour has been measured.
+ */
+const MAC_FLAGGED_KEYS: Record<string, { keyCode: number; flags: number }> = {
+  left: { keyCode: 123, flags: CG_FLAG.numericPad | CG_FLAG.secondaryFn },
+  right: { keyCode: 124, flags: CG_FLAG.numericPad | CG_FLAG.secondaryFn },
+  down: { keyCode: 125, flags: CG_FLAG.numericPad | CG_FLAG.secondaryFn },
+  up: { keyCode: 126, flags: CG_FLAG.numericPad | CG_FLAG.secondaryFn },
+};
+
+const MAC_MODIFIER_FLAGS: Record<string, number> = {
+  control: CG_FLAG.control,
+  shift: CG_FLAG.shift,
+  alt: CG_FLAG.alt,
+  command: CG_FLAG.command,
+};
+
 /**
  * Resolve a user-friendly key name to robotjs key name.
  * Unknown names are rejected: passing them on would drop them silently, and "super+v"
@@ -98,12 +129,12 @@ function resolveKey(name: string, combination: string): string {
 }
 
 /**
- * Execute a Swift snippet for mouse operations.
- * Uses CGEvent API which works reliably on macOS Sequoia.
+ * Execute a Swift snippet that posts CGEvents: mouse operations, and keys robotjs cannot
+ * send correctly. The CGEvent API works reliably on macOS Sequoia and later.
  */
-async function swiftMouse(code: string): Promise<string> {
+async function swiftEvents(code: string, timeoutMs = 10000): Promise<string> {
   const script = `import CoreGraphics\n${code}`;
-  const { stdout } = await execFileAsync('swift', ['-e', script], { timeout: 10000 });
+  const { stdout } = await execFileAsync('swift', ['-e', script], { timeout: timeoutMs });
   return stdout.trim();
 }
 
@@ -171,6 +202,12 @@ export class InputController {
 
     if (!mainKey && modifiers.length > 0) {
       mainKey = modifiers.pop()!;
+    }
+
+    const flaggedKey = process.platform === 'darwin' ? MAC_FLAGGED_KEYS[mainKey] : undefined;
+    if (flaggedKey) {
+      await this.keyMacOS(flaggedKey.keyCode, flaggedKey.flags, modifiers, repeat);
+      return;
     }
 
     for (let i = 0; i < repeat; i++) {
@@ -269,6 +306,28 @@ export class InputController {
 
   // --- macOS Swift/CGEvent implementations ---
 
+  /** Press a key with explicit device flags, like a physical key; all repeats in one Swift call */
+  private async keyMacOS(keyCode: number, keyFlags: number, modifiers: string[], repeat: number): Promise<void> {
+    const flags = modifiers.reduce((all, modifier) => all | (MAC_MODIFIER_FLAGS[modifier] ?? 0), keyFlags);
+    // Per press: 10 ms after key down and after key up, 50 ms before the next press (as robotjs)
+    const pressMs = 70;
+    const code = `
+let source = CGEventSource(stateID: .hidSystemState)
+let flags = CGEventFlags(rawValue: ${flags})
+for i in 0..<${repeat} {
+    if i > 0 { usleep(50000) }
+    for down in [true, false] {
+        let event = CGEvent(keyboardEventSource: source, virtualKey: ${keyCode}, keyDown: down)
+        event?.flags = flags
+        event?.post(tap: .cghidEventTap)
+        usleep(10000)
+    }
+}
+`;
+    // The usual 10 s cover compiling the snippet; the presses come on top
+    await swiftEvents(code, 10000 + repeat * pressMs);
+  }
+
   private async clickMacOS(x: number, y: number, button: string, doubleClick: boolean): Promise<void> {
     const mouseButton = button === 'right' ? '.right' : button === 'middle' ? '.center' : '.left';
     const downType = button === 'right' ? '.rightMouseDown' : '.leftMouseDown';
@@ -297,7 +356,7 @@ up2?.post(tap: .cghidEventTap)
 `;
     }
 
-    await swiftMouse(code);
+    await swiftEvents(code);
   }
 
   private async dragMacOS(sx: number, sy: number, ex: number, ey: number): Promise<void> {
@@ -328,7 +387,7 @@ let mouseUp = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCurso
 mouseUp?.post(tap: .cghidEventTap)
 `;
 
-    await swiftMouse(code);
+    await swiftEvents(code);
   }
 
   private async scrollMacOS(x: number, y: number, direction: string, amount: number): Promise<void> {
@@ -348,7 +407,7 @@ let scrollEvent = CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount
 scrollEvent?.post(tap: CGEventTapLocation.cghidEventTap)
 `;
 
-    await swiftMouse(code);
+    await swiftEvents(code);
   }
 }
 
