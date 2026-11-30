@@ -8,8 +8,9 @@ dist/
 build/
 *.tsbuildinfo
 
-# Claude Code (machine-local settings)
+# Claude Code (machine-local settings and session notes)
 .claude/settings.local.json
+.claude/memory/
 
 # Environment
 .env
