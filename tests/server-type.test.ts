@@ -100,7 +100,9 @@ describe('desktop_type active window check', () => {
       await call('desktop_key', { key: 'enter' });
       await call('desktop_type', { text: 'hello' });
 
-      // Never waits for a helper that is starting or busy: tracking only adds information
+      // After the key, before and after typing; never waiting for a helper that is starting or
+      // busy, since tracking only adds information
+      expect(mockActive).toHaveBeenCalledTimes(3);
       for (const [options] of mockActive.mock.calls) expect(options).toEqual({ ifIdle: true });
     });
 

@@ -52,7 +52,9 @@ export class AccessibilityReader {
    * Read the accessibility tree of a window or the frontmost app.
    */
   async readUI(options: ReadUIOptions = {}): Promise<UIElement[]> {
-    const { windowTitle, depth = 10, filter = 'all' } = options;
+    const { windowTitle, filter = 'all' } = options;
+    // The tool schema allows a fractional depth; the readers take a whole number
+    const depth = Math.trunc(options.depth ?? 10);
 
     let rawTree: RawUIElement[];
     if (process.platform === 'darwin') {
@@ -217,9 +219,7 @@ export class AccessibilityReader {
   private async readTreeUIA(windowTitle: string | undefined, maxDepth: number): Promise<RawUIElement[]> {
     try {
       // System.Windows.Automation in the Windows helper; the title goes in as an argument
-      // The schema allows a fractional depth; the helper reads a whole number
-      const depth = String(Math.trunc(maxDepth));
-      const json = await winHelper.request('uia', [windowTitle ?? '', depth], UIA_TIMEOUT_MS);
+      const json = await winHelper.request('uia', [windowTitle ?? '', String(maxDepth)], UIA_TIMEOUT_MS);
       return JSON.parse(json) as RawUIElement[];
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);

@@ -221,6 +221,39 @@ describe('ScreenCapture on Windows', () => {
 
       expect(unlinkSync).toHaveBeenCalledWith(captureCall().path);
     });
+
+    it('should remove the capture file a little later while the ended helper still holds it', async () => {
+      vi.useFakeTimers();
+      mockRequest.mockImplementation(async (command: string) => {
+        if (command === 'monitors') return MONITORS;
+        throw new Error('CoDriver: the Windows helper did not answer "capture".');
+      });
+      vi.mocked(unlinkSync).mockImplementationOnce(() => {
+        throw Object.assign(new Error('EBUSY: resource busy or locked'), { code: 'EBUSY' });
+      });
+
+      await expect(capture.capture({ screen: 0 })).rejects.toThrow('did not answer');
+      expect(unlinkSync).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(5000);
+      vi.useRealTimers();
+
+      expect(unlinkSync).toHaveBeenCalledTimes(2);
+      expect(vi.mocked(unlinkSync).mock.calls[1]![0]).toBe(captureCall().path);
+    });
+
+    it('should not try again when the capture file was never written', async () => {
+      vi.useFakeTimers();
+      mockHelper('not found');
+      vi.mocked(unlinkSync).mockImplementationOnce(() => {
+        throw Object.assign(new Error('ENOENT: no such file or directory'), { code: 'ENOENT' });
+      });
+
+      await expect(capture.capture({ screen: 0 })).rejects.toThrow('Failed to capture display');
+      await vi.advanceTimersByTimeAsync(5000);
+      vi.useRealTimers();
+
+      expect(unlinkSync).toHaveBeenCalledTimes(1);
+    });
   });
 
   describe('toDesktopCoordinate', () => {

@@ -605,6 +605,14 @@ describe('AccessibilityReader', () => {
         expect(elements[0].bounds).toEqual([939, 402, 661, 465]);
       });
 
+      it('should pass a whole depth, as the schema allows fractions and argparse wants an int', async () => {
+        mockHelper();
+
+        await reader.readUI({ windowTitle: 'My App', depth: 2.5 });
+
+        expect(callsOf(mockExecFile, 'python3')[0]!.slice(1)).toEqual(['--depth=2', '--title=My App']);
+      });
+
       it('should run the pyatspi helper script with python3', async () => {
         mockHelper();
 

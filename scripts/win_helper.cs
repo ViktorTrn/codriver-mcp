@@ -235,7 +235,8 @@ public static class CoDriverWinHelper {
     /// SetForegroundWindow, checked. Windows refuses it while the user works in another app
     /// (foreground lock); attached to the input of the foreground window's thread it is allowed.
     static bool BringToFront(IntPtr target) {
-        if (SetForegroundWindow(target) && WaitForForeground(target)) return true;
+        IntPtr before = GetForegroundWindow();
+        if (SetForegroundWindow(target) && WaitForForeground(target, before)) return true;
 
         uint pid;
         uint foregroundThread = GetWindowThreadProcessId(GetForegroundWindow(), out pid);
@@ -249,24 +250,27 @@ public static class CoDriverWinHelper {
                 AttachThreadInput(ownThread, foregroundThread, false);
             }
         }
-        return WaitForForeground(target);
+        return WaitForForeground(target, before);
     }
 
     /// The switch completes asynchronously, Chrome took over 0.1 s (measured); in between there
     /// may be no foreground window at all
-    static bool WaitForForeground(IntPtr target) {
+    static bool WaitForForeground(IntPtr target, IntPtr before) {
         for (int waited = 0; ; waited += 10) {
-            if (InFront(target)) return true;
+            if (InFront(target, before)) return true;
             if (waited >= 500) return false;
             Thread.Sleep(10);
         }
     }
 
-    /// The target is in front, or a window it owns: a modal dialog, or the main form of a
-    /// Delphi program, whose owner is the application window Process.MainWindowHandle names
-    static bool InFront(IntPtr target) {
+    /// The target is in front, or a window it owns that came to the front by this call: a modal
+    /// dialog, or the main form of a Delphi program, whose owner is the application window
+    /// Process.MainWindowHandle names. An owned window that was in front already (a Find
+    /// dialog) does not count, or a refused switch would pass for a successful one.
+    static bool InFront(IntPtr target, IntPtr before) {
         IntPtr foreground = GetForegroundWindow();
-        return foreground == target || (foreground != IntPtr.Zero && GetAncestor(foreground, GA_ROOTOWNER) == target);
+        if (foreground == target) return true;
+        return foreground != IntPtr.Zero && foreground != before && GetAncestor(foreground, GA_ROOTOWNER) == target;
     }
 
     // --- Monitors and capture ---
@@ -329,9 +333,10 @@ public static class CoDriverWinHelper {
     static string ReadTree(string windowTitle, int maxDepth) {
         AutomationElement root = null;
         if (windowTitle.Length == 0) {
-            // None while the foreground changes or the desktop is locked: an empty tree, not an error
+            // None while the foreground changes or the desktop is locked. An error rather than an
+            // empty tree, which would also throw away the refs of the previous read
             IntPtr foreground = GetForegroundWindow();
-            if (foreground == IntPtr.Zero) return "[]";
+            if (foreground == IntPtr.Zero) throw new ProtocolException("no window is in front");
             root = AutomationElement.FromHandle(foreground);
         } else {
             var windows = AutomationElement.RootElement.FindAll(TreeScope.Children, Condition.TrueCondition);

@@ -37,6 +37,9 @@ const STARTUP_TIMEOUT_MS = 60_000;
 /** How long an answer may take unless the caller says otherwise */
 export const DEFAULT_TIMEOUT_MS = 15_000;
 
+/** How long wake() waits after a failed start before it tries again */
+const RESTART_PAUSE_MS = 30_000;
+
 /** How much of the helper's error output to keep for the message when it cannot start */
 const STDERR_LIMIT = 4_000;
 
@@ -77,11 +80,24 @@ export class WinHelper {
   private queue: Promise<unknown> = Promise.resolve();
   /** Commands queued or running */
   private queued = 0;
+  /** When a start last failed; wake() leaves the helper alone for a while after that */
+  private failedAt = Number.NEGATIVE_INFINITY;
 
   /** Start and compile in the background at server start, so the first tool call does not wait */
   prepare(): void {
     if (process.platform !== 'win32') return;
     // A failure is reported by the first real call
+    this.wake();
+  }
+
+  /**
+   * Start the helper in the background unless it runs, is starting, or failed to start less than
+   * RESTART_PAUSE_MS ago. For lookups that only add information: they must not start a
+   * PowerShell on every click where it cannot start (Constrained Language Mode, for one).
+   * Commands the user asked for (request) always try at once.
+   */
+  wake(): void {
+    if (this.started || Date.now() - this.failedAt < RESTART_PAUSE_MS) return;
     this.helper().catch(() => {});
   }
 
@@ -125,6 +141,7 @@ export class WinHelper {
       // Whatever made it fail (spawn throws for EPERM, for one), the next command tries again
       started.catch(() => {
         if (this.started === started) this.started = null;
+        this.failedAt = Date.now();
       });
     }
     return this.started;

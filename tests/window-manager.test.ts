@@ -17,7 +17,7 @@ vi.mock('../src/modules/mac-helper.js', () => ({
 
 // Windows asks the long-running C# helper
 vi.mock('../src/modules/win-helper.js', () => ({
-  winHelper: { request: vi.fn(), isIdle: vi.fn(() => true) },
+  winHelper: { request: vi.fn(), isIdle: vi.fn(() => true), wake: vi.fn() },
 }));
 
 import { execFile } from 'node:child_process';
@@ -230,11 +230,13 @@ describe('WindowManager', () => {
         expect(mockRequest).toHaveBeenCalledWith('active', [], 2000);
       });
 
-      it('should neither wait for nor start a helper that is busy or not running in that case', async () => {
-        vi.mocked(winHelper.isIdle).mockReturnValue(false);
+      it('should not wait for a helper that is busy or not running in that case, only wake it', async () => {
+        vi.mocked(winHelper.isIdle).mockReturnValueOnce(false);
 
         await expect(wm.getActiveWindow({ ifIdle: true })).rejects.toThrow('not idle');
         expect(mockRequest).not.toHaveBeenCalled();
+        // So the next lookup finds it running, unless it failed to start a moment ago
+        expect(winHelper.wake).toHaveBeenCalled();
       });
     });
 

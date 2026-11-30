@@ -184,6 +184,41 @@ describe('WinHelper', () => {
       await expect(next).resolves.toBe('[]');
     });
 
+    describe('wake', () => {
+      it('should start the helper in the background when none runs', async () => {
+        fakeHelpers();
+        const win = new WinHelper();
+
+        win.wake();
+        win.wake(); // already starting
+
+        expect(mockSpawn).toHaveBeenCalledTimes(1);
+      });
+
+      it('should leave the helper alone for a while after a failed start, unlike a real command', async () => {
+        vi.useFakeTimers();
+        const helpers = fakeHelpers();
+        const win = new WinHelper();
+
+        win.wake();
+        helpers[0]!.emit('exit', 1, null);
+        await vi.advanceTimersByTimeAsync(10);
+        win.wake();
+        expect(mockSpawn).toHaveBeenCalledTimes(1);
+
+        await vi.advanceTimersByTimeAsync(30_000);
+        win.wake();
+        expect(mockSpawn).toHaveBeenCalledTimes(2);
+
+        // A command the user asked for tries at once
+        helpers[1]!.emit('exit', 1, null);
+        await vi.advanceTimersByTimeAsync(10);
+        void win.request('windows').catch(() => {});
+        await vi.advanceTimersByTimeAsync(10);
+        expect(mockSpawn).toHaveBeenCalledTimes(3);
+      });
+    });
+
     describe('isIdle', () => {
       it('should be idle only while the helper is ready and no command is queued or running', async () => {
         const helpers = fakeHelpers();

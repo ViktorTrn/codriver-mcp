@@ -34,6 +34,31 @@ async function captureWindows(imgPath: string, deviceName?: string): Promise<voi
   }
 }
 
+/** How long to wait before removing a capture file again that was still held open */
+const REMOVE_RETRY_MS = 2_000;
+
+/**
+ * Remove a capture file. After a timeout the helper is being ended and may still hold the file
+ * it was writing (EBUSY), so that one is removed a little later.
+ */
+function removeCapture(path: string): void {
+  try {
+    unlinkSync(path);
+  } catch (error) {
+    // Never written
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+    setTimeout(() => {
+      try {
+        unlinkSync(path);
+      } catch (retryError) {
+        if ((retryError as NodeJS.ErrnoException).code !== 'ENOENT') {
+          console.error(`CoDriver: could not remove the screenshot file ${path}: ${(retryError as Error).message}`);
+        }
+      }
+    }, REMOVE_RETRY_MS).unref();
+  }
+}
+
 /** Monitor in virtual desktop coordinates (physical pixels) */
 interface Monitor {
   /** Device name on Windows (`\\.\DISPLAY1`), xrandr output name on Linux (`eDP-1`) */
@@ -136,11 +161,7 @@ export class ScreenCapture {
         buffer = readFileSync(imgPath);
       } finally {
         // Also after a failed or timed-out capture: a partial file may hold screen content
-        try {
-          unlinkSync(imgPath);
-        } catch {
-          // Never written
-        }
+        removeCapture(imgPath);
       }
     } else if (process.platform === 'linux') {
       assertX11();

@@ -87,7 +87,11 @@ export class WindowManager {
       if (ifIdle) {
         // Only when it can answer at once: never wait for a start or a long UI Automation read,
         // and never start a helper that might not start
-        if (!winHelper.isIdle()) throw new Error('The Windows helper is not idle.');
+        if (!winHelper.isIdle()) {
+          // Started in the background, so the next lookup finds it running
+          winHelper.wake();
+          throw new Error('The Windows helper is not idle.');
+        }
         return JSON.parse(await winHelper.request('active', [], IDLE_LOOKUP_TIMEOUT_MS)) as ActiveWindow | null;
       }
       // Same result as the focused entry of listWindows: visible and titled, or null
