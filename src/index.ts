@@ -123,7 +123,7 @@ Remote Configuration (HTTP transport):
   }
 
   if (args.version) {
-    console.log('codriver-mcp v0.6.1');
+    console.log('codriver-mcp v0.6.2');
     process.exit(0);
   }
 

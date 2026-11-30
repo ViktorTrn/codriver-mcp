@@ -6,7 +6,7 @@
 
 **Analogy:** What "Claude in Chrome" is for the browser, CoDriver is for the entire desktop.
 
-**Current Status:** v0.6.1 - macOS + Windows + Linux (X11) Support
+**Current Status:** v0.6.2 - macOS + Windows + Linux (X11) Support
 
 ## Architecture
 
