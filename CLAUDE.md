@@ -45,7 +45,7 @@ CoDriver MCP Server (macOS / Windows / Linux X11)
 
 | Layer | Technology |
 |-------|------------|
-| Runtime | Node.js 24 LTS, TypeScript 5.7+ |
+| Runtime | Node.js 22+ (engines; @types/node follows the minimum), CI on 22 and 24, TypeScript 5.7+ |
 | MCP SDK | @modelcontextprotocol/sdk v1.26 |
 | Screenshots | screenshot-desktop (macOS, Linux) / PowerShell+GDI (Windows) + sharp |
 | Input Control | @jitsi/robotjs v0.6.21 (+ xdotool for text on Linux) |
