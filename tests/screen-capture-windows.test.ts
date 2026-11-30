@@ -1,9 +1,13 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
-// Mock child_process: the capture runs as a PowerShell script via execFile
+// Nothing may run per call: the capture goes to the long-running Windows helper
 vi.mock('node:child_process', () => ({
   execFile: vi.fn(),
   execFileSync: vi.fn(),
+}));
+
+vi.mock('../src/modules/win-helper.js', () => ({
+  winHelper: { request: vi.fn() },
 }));
 
 // Pretend the capture file is readable
@@ -40,39 +44,30 @@ vi.mock('sharp', () => ({
 import { execFile, execFileSync } from 'node:child_process';
 import { writeFileSync } from 'node:fs';
 import { windowManager } from '../src/modules/window-manager.js';
+import { winHelper } from '../src/modules/win-helper.js';
 import { ScreenCapture } from '../src/modules/screen-capture.js';
 
 const mockExecFile = vi.mocked(execFile);
+const mockRequest = vi.mocked(winHelper.request);
 const mockListWindows = vi.mocked(windowManager.listWindows);
 
 // Layout of IBT01: secondary monitor right, primary 4K, 4K monitor left with negative coordinates
-const LIST_OUTPUT = [
-  '\\\\.\\DISPLAY2;731;5760;1931;3840;1',
-  '\\\\.\\DISPLAY3;0;3840;2160;0;1',
-  '\\\\.\\DISPLAY4;-97;0;2063;-3840;1',
-  '',
-].join('\r\n');
+const MONITORS = JSON.stringify([
+  { name: '\\\\.\\DISPLAY2', x: 3840, y: 731, width: 1920, height: 1200 },
+  { name: '\\\\.\\DISPLAY3', x: 0, y: 0, width: 3840, height: 2160 },
+  { name: '\\\\.\\DISPLAY4', x: -3840, y: -97, width: 3840, height: 2160 },
+]);
 
-/** The PowerShell script passed to execFile (last argument after the flags) */
-function scriptOf(call: unknown[]): string {
-  return (call[1] as string[]).at(-1)!;
+/** Answer the monitor list with MONITORS and a capture with captureAnswer */
+function mockHelper(captureAnswer = 'captured') {
+  mockRequest.mockImplementation(async (command: string) => (command === 'monitors' ? MONITORS : captureAnswer));
 }
 
-const isList = (call: unknown[]) => scriptOf(call).includes('[CoDriverScreen]::List()');
-
-/** Answer the monitor list with LIST_OUTPUT and any capture call with captureStdout */
-function mockPowerShell(captureStdout = '') {
-  mockExecFile.mockImplementation(((...call: unknown[]) => {
-    const cb = call.at(-1) as Function;
-    cb(null, isList(call) ? LIST_OUTPUT : captureStdout, '');
-  }) as never);
-}
-
-/** The capture call: [CoDriverScreen]::Capture('<path>', '<device>') */
+/** The capture command's arguments: path of the PNG file and device name */
 function captureCall(): { path: string; device: string } {
-  const call = mockExecFile.mock.calls.find((c) => !isList(c));
-  const match = /\[CoDriverScreen\]::Capture\('((?:[^']|'')*)', '((?:[^']|'')*)'\)/.exec(scriptOf(call!));
-  return { path: match![1]!, device: match![2]! };
+  const call = mockRequest.mock.calls.find(([command]) => command === 'capture');
+  const [path, device] = call![1]!;
+  return { path: path!, device: device! };
 }
 
 function win(title: string, x: number, y: number, width: number, height: number) {
@@ -97,8 +92,8 @@ describe('ScreenCapture on Windows', () => {
   });
 
   describe('listDisplays', () => {
-    it('should parse monitors from PowerShell, including negative coordinates', async () => {
-      mockPowerShell();
+    it('should take the monitors from the helper, including negative coordinates', async () => {
+      mockHelper();
 
       const displays = await capture.listDisplays();
 
@@ -112,20 +107,18 @@ describe('ScreenCapture on Windows', () => {
 
   // ThreatDown quarantines screenshot-desktop's screenCapture bat as RiskWare.ScreenCapture
   describe('antivirus-safe capture', () => {
-    it('should run hidden PowerShell instead of a helper exe', async () => {
-      mockPowerShell();
+    it('should capture through the Windows helper instead of a helper exe', async () => {
+      mockHelper();
 
       await capture.capture();
 
-      for (const call of mockExecFile.mock.calls) {
-        expect(call[0]).toBe('powershell');
-        expect(call[2]).toEqual(expect.objectContaining({ windowsHide: true }));
-      }
-      expect(captureCall().device).toBe('');
+      expect(mockRequest).toHaveBeenCalledWith(
+        'capture', [expect.stringMatching(/codriver_screenshot_\d+\.png$/), ''], expect.any(Number));
+      expect(mockExecFile).not.toHaveBeenCalled();
     });
 
     it('should neither write nor compile helper files', async () => {
-      mockPowerShell();
+      mockHelper();
 
       await capture.capture({ screen: 1 });
       await capture.listDisplays();
@@ -134,30 +127,23 @@ describe('ScreenCapture on Windows', () => {
       expect(execFileSync).not.toHaveBeenCalled();
     });
 
-    it('should make the capture DPI-aware like the former exe (dpiAware True/PM)', async () => {
-      mockPowerShell();
-
-      await capture.listDisplays();
-
-      expect(scriptOf(mockExecFile.mock.calls[0]!)).toContain('SetThreadDpiAwarenessContext');
-    });
-
-    it('should escape quotes in the capture path', async () => {
+    it('should pass the capture path on as it is', async () => {
       vi.stubEnv('TEMP', "C:\\Users\\O'Brien\\Temp");
       vi.stubEnv('TMP', "C:\\Users\\O'Brien\\Temp");
       vi.stubEnv('TMPDIR', "/tmp/O'Brien"); // CI also runs this file on macOS
-      mockPowerShell();
+      mockHelper();
 
       await capture.capture();
 
-      expect(captureCall().path).toContain("O''Brien");
+      expect(captureCall().path).toContain("O'Brien");
+      expect(captureCall().path).not.toContain("O''Brien");
       vi.unstubAllEnvs();
     });
   });
 
   describe('capture with windowTitle', () => {
     it('should capture the monitor holding the window and crop to it', async () => {
-      mockPowerShell();
+      mockHelper();
       mockListWindows.mockResolvedValue([win('Labelwin (IBT Ingenierbüro Trncik)', 3840, 731, 321, 556)]);
 
       const result = await capture.capture({ windowTitle: 'labelwin (ibt' });
@@ -169,7 +155,7 @@ describe('ScreenCapture on Windows', () => {
     });
 
     it('should handle monitors with negative coordinates', async () => {
-      mockPowerShell();
+      mockHelper();
       mockListWindows.mockResolvedValue([win('Fällige Tätigkeiten', -3840, 959, 1920, 1056)]);
 
       await capture.capture({ windowTitle: 'Fällige' });
@@ -179,7 +165,7 @@ describe('ScreenCapture on Windows', () => {
     });
 
     it('should clip a window that extends beyond its monitor', async () => {
-      mockPowerShell();
+      mockHelper();
       mockListWindows.mockResolvedValue([win('Maximized', -8, -8, 3856, 2176)]);
 
       await capture.capture({ windowTitle: 'Maximized' });
@@ -189,15 +175,15 @@ describe('ScreenCapture on Windows', () => {
     });
 
     it('should throw instead of falling back when the window is not found', async () => {
-      mockPowerShell();
+      mockHelper();
       mockListWindows.mockResolvedValue([win('Other', 0, 0, 100, 100)]);
 
       await expect(capture.capture({ windowTitle: 'Labelwin' })).rejects.toThrow('not found');
-      expect(mockExecFile).not.toHaveBeenCalled();
+      expect(mockRequest).not.toHaveBeenCalled();
     });
 
     it('should throw for a minimized window', async () => {
-      mockPowerShell();
+      mockHelper();
       mockListWindows.mockResolvedValue([win('Firefox', -32000, -32000, 160, 28)]);
 
       await expect(capture.capture({ windowTitle: 'Firefox' })).rejects.toThrow('not visible');
@@ -206,7 +192,7 @@ describe('ScreenCapture on Windows', () => {
 
   describe('capture with screen', () => {
     it('should capture the display with the given index', async () => {
-      mockPowerShell();
+      mockHelper();
 
       await capture.capture({ screen: 2 });
 
@@ -214,13 +200,13 @@ describe('ScreenCapture on Windows', () => {
     });
 
     it('should throw for an unknown display index', async () => {
-      mockPowerShell();
+      mockHelper();
 
       await expect(capture.capture({ screen: 7 })).rejects.toThrow('Display 7 not found');
     });
 
     it('should throw when the display cannot be captured', async () => {
-      mockPowerShell('Unable to capture image');
+      mockHelper('not found');
 
       await expect(capture.capture({ screen: 0 })).rejects.toThrow('Failed to capture display');
     });
@@ -228,33 +214,33 @@ describe('ScreenCapture on Windows', () => {
 
   describe('toDesktopCoordinate', () => {
     it('should add the monitor origin to screen-relative coordinates', async () => {
-      mockPowerShell();
+      mockHelper();
 
       await expect(capture.toDesktopCoordinate(0, [100, 50])).resolves.toEqual([3940, 781]);
     });
 
     it('should handle monitors with negative coordinates', async () => {
-      mockPowerShell();
+      mockHelper();
 
       await expect(capture.toDesktopCoordinate(2, [840, 1097])).resolves.toEqual([-3000, 1000]);
     });
 
     it('should reject coordinates outside the monitor', async () => {
-      mockPowerShell();
+      mockHelper();
 
       await expect(capture.toDesktopCoordinate(0, [1920, 10])).rejects.toThrow('outside display 0');
       await expect(capture.toDesktopCoordinate(0, [-1, 10])).rejects.toThrow('outside display 0');
     });
 
     it('should throw for an unknown display index', async () => {
-      mockPowerShell();
+      mockHelper();
 
       await expect(capture.toDesktopCoordinate(7, [0, 0])).rejects.toThrow('Display 7 not found');
     });
   });
 
   it('should capture the primary display by default', async () => {
-    mockPowerShell();
+    mockHelper();
 
     await capture.capture();
 

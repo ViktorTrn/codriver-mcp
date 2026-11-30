@@ -1,0 +1,378 @@
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { EventEmitter } from 'node:events';
+import { PassThrough } from 'node:stream';
+
+vi.mock('node:child_process', () => ({
+  spawn: vi.fn(),
+}));
+
+import { spawn } from 'node:child_process';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { WinHelper } from '../src/modules/win-helper.js';
+import { PS_FLAGS } from '../src/modules/powershell.js';
+
+const mockSpawn = vi.mocked(spawn);
+
+/** Stand-in for the PowerShell running the helper: records commands, answers on demand */
+class FakeHelper extends EventEmitter {
+  stdin = { write: vi.fn(), on: vi.fn(), unref: vi.fn() };
+  stdout = new PassThrough();
+  stderr = new PassThrough();
+  unref = vi.fn();
+  kill = vi.fn(() => {
+    this.emit('exit', null, 'SIGTERM');
+    return true;
+  });
+
+  get commands(): string[] {
+    return this.stdin.write.mock.calls.map((call) => String(call[0]).trim());
+  }
+
+  answer(line: string): void {
+    this.stdout.write(`${line}\n`);
+  }
+}
+
+/** Make spawn hand out fresh fake helpers and collect them */
+function fakeHelpers(): FakeHelper[] {
+  const helpers: FakeHelper[] = [];
+  mockSpawn.mockImplementation((() => {
+    const helper = new FakeHelper();
+    helpers.push(helper);
+    return helper;
+  }) as never);
+  return helpers;
+}
+
+/** Wait until the helper at that index has received exactly these commands */
+async function received(helpers: FakeHelper[], index: number, commands: string[]): Promise<void> {
+  await vi.waitFor(() => expect(helpers[index]?.commands).toEqual(commands));
+}
+
+/** Wait for the helper at that index to be started, then report it ready */
+async function ready(helpers: FakeHelper[], index = 0): Promise<FakeHelper> {
+  await vi.waitFor(() => expect(helpers[index]).toBeDefined());
+  helpers[index]!.answer('ready');
+  return helpers[index]!;
+}
+
+const b64 = (text: string) => Buffer.from(text, 'utf8').toString('base64');
+
+describe('WinHelper', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.stubGlobal('process', { ...process, platform: 'win32' });
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  describe('starting', () => {
+    it('should run the C# helper in one hidden PowerShell, compiled from scripts/win_helper.cs', async () => {
+      const helpers = fakeHelpers();
+      const win = new WinHelper();
+
+      const first = win.request('monitors');
+      await ready(helpers);
+      await received(helpers, 0, ['monitors']);
+      helpers[0]!.answer('ok []');
+      await first;
+      const second = win.request('active');
+      await received(helpers, 0, ['monitors', 'active']);
+      helpers[0]!.answer('ok null');
+      await second;
+
+      expect(mockSpawn).toHaveBeenCalledTimes(1);
+      const [command, args, options] = mockSpawn.mock.calls[0]!;
+      expect(command).toBe('powershell');
+      expect((args as string[]).slice(0, -1)).toEqual(PS_FLAGS);
+      const bootstrap = (args as string[]).at(-1)!;
+      // The C# is read from the file by a short command: no script file runs, so no
+      // execution policy applies, and the command line stays short
+      expect(bootstrap).toMatch(/ReadAllText\('[^']*scripts[\\/]win_helper\.cs'\)/);
+      expect(bootstrap).toContain('[CoDriverWinHelper]::Run()');
+      expect(options).toEqual(expect.objectContaining({ windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] }));
+    });
+
+    it('should write the first command only once the helper is ready', async () => {
+      const helpers = fakeHelpers();
+
+      const done = new WinHelper().request('windows');
+      await vi.waitFor(() => expect(helpers).toHaveLength(1));
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(helpers[0]!.commands).toEqual([]);
+
+      helpers[0]!.answer('ready');
+      await received(helpers, 0, ['windows']);
+      helpers[0]!.answer('ok []');
+      await expect(done).resolves.toBe('[]');
+    });
+
+    it('should ignore whatever PowerShell prints before the helper is ready', async () => {
+      const helpers = fakeHelpers();
+
+      const done = new WinHelper().request('active');
+      await vi.waitFor(() => expect(helpers).toHaveLength(1));
+      helpers[0]!.answer('WARNING: something from Add-Type');
+      helpers[0]!.answer('ready');
+      await received(helpers, 0, ['active']);
+      helpers[0]!.answer('ok null');
+
+      await expect(done).resolves.toBe('null');
+    });
+
+    it('should name the error output when the helper ends before it is ready', async () => {
+      const helpers = fakeHelpers();
+      const win = new WinHelper();
+
+      const failing = win.request('windows');
+      await vi.waitFor(() => expect(helpers).toHaveLength(1));
+      helpers[0]!.stderr.write('Add-Type : c:\\Temp\\x.cs(12) : ; expected\r\n    + CategoryInfo : InvalidData\r\n');
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      helpers[0]!.emit('exit', 1, null);
+
+      await expect(failing).rejects.toThrow(/could not start its Windows helper.*; expected/);
+
+      // The next call tries again
+      const next = win.request('windows');
+      await ready(helpers, 1);
+      await received(helpers, 1, ['windows']);
+      helpers[1]!.answer('ok []');
+      await expect(next).resolves.toBe('[]');
+    });
+
+    it('should give up on a helper that never gets ready', async () => {
+      vi.useFakeTimers();
+      const helpers = fakeHelpers();
+
+      const outcome = new WinHelper().request('windows').then(() => null, (error: Error) => error);
+      await vi.waitFor(() => expect(helpers).toHaveLength(1));
+      await vi.advanceTimersByTimeAsync(60_000);
+
+      expect((await outcome)?.message).toContain('did not get ready');
+      expect(helpers[0]!.kill).toHaveBeenCalled();
+    });
+
+    it('should fail when PowerShell cannot be started at all', async () => {
+      const helpers = fakeHelpers();
+
+      const failing = new WinHelper().request('windows');
+      await vi.waitFor(() => expect(helpers).toHaveLength(1));
+      helpers[0]!.emit('error', Object.assign(new Error('spawn powershell ENOENT'), { code: 'ENOENT' }));
+
+      await expect(failing).rejects.toThrow('ENOENT');
+    });
+
+    describe('prepare', () => {
+      it('should start the helper in the background at server start', async () => {
+        const helpers = fakeHelpers();
+        const win = new WinHelper();
+
+        win.prepare();
+        expect(mockSpawn).toHaveBeenCalledTimes(1);
+
+        // The first real command uses the same helper
+        const done = win.request('active');
+        await ready(helpers);
+        await received(helpers, 0, ['active']);
+        helpers[0]!.answer('ok null');
+        await done;
+        expect(mockSpawn).toHaveBeenCalledTimes(1);
+      });
+
+      it('should swallow a failed start, the first real call reports it', async () => {
+        const helpers = fakeHelpers();
+
+        expect(() => new WinHelper().prepare()).not.toThrow();
+        helpers[0]!.emit('exit', 1, null);
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      });
+
+      it.each(['darwin', 'linux'])('should do nothing on %s', (platform) => {
+        vi.stubGlobal('process', { ...process, platform });
+
+        new WinHelper().prepare();
+
+        expect(mockSpawn).not.toHaveBeenCalled();
+      });
+    });
+  });
+
+  describe('request', () => {
+    it('should resolve with what follows "ok"', async () => {
+      const helpers = fakeHelpers();
+      const win = new WinHelper();
+
+      const listed = win.request('windows');
+      await ready(helpers);
+      await received(helpers, 0, ['windows']);
+      helpers[0]!.answer('ok [{"title":"Rechner"}]');
+      await expect(listed).resolves.toBe('[{"title":"Rechner"}]');
+
+      const bare = win.request('active');
+      await received(helpers, 0, ['windows', 'active']);
+      helpers[0]!.answer('ok');
+      await expect(bare).resolves.toBe('');
+    });
+
+    it('should send arguments base64 encoded, so any text survives', async () => {
+      const helpers = fakeHelpers();
+      const title = 'Mail — Posteingang "neu"\nzwei Zeilen, Viktor’s';
+
+      const done = new WinHelper().request('focus', [title]);
+      await ready(helpers);
+      await received(helpers, 0, [`focus ${b64(title)}`]);
+      helpers[0]!.answer('ok focused');
+
+      await expect(done).resolves.toBe('focused');
+    });
+
+    it('should keep empty arguments in their place', async () => {
+      const helpers = fakeHelpers();
+
+      const done = new WinHelper().request('capture', ['C:\\Temp\\shot.png', '']);
+      await ready(helpers);
+      await vi.waitFor(() => expect(helpers[0]!.stdin.write).toHaveBeenCalled());
+      expect(helpers[0]!.stdin.write).toHaveBeenCalledWith(`capture ${b64('C:\\Temp\\shot.png')} \n`);
+      helpers[0]!.answer('ok captured');
+      await done;
+    });
+
+    it('should reject with the reason the helper gives', async () => {
+      const helpers = fakeHelpers();
+
+      const done = new WinHelper().request('teleport');
+      await ready(helpers);
+      await received(helpers, 0, ['teleport']);
+      helpers[0]!.answer('error unknown command teleport');
+
+      await expect(done).rejects.toThrow('unknown command teleport');
+    });
+
+    it('should send the next command only after the previous one is answered', async () => {
+      const helpers = fakeHelpers();
+      const win = new WinHelper();
+
+      const first = win.request('windows');
+      const second = win.request('monitors');
+      await ready(helpers);
+      await received(helpers, 0, ['windows']);
+
+      helpers[0]!.answer('ok []');
+      await expect(first).resolves.toBe('[]');
+      await received(helpers, 0, ['windows', 'monitors']);
+      helpers[0]!.answer('ok [1]');
+
+      await expect(second).resolves.toBe('[1]');
+      expect(mockSpawn).toHaveBeenCalledTimes(1);
+    });
+
+    it('should start a command\'s timeout only when it is written, not while it waits its turn', async () => {
+      vi.useFakeTimers();
+      const helpers = fakeHelpers();
+      const win = new WinHelper();
+
+      const slow = win.request('uia', ['', '10'], 60_000);
+      const quick = win.request('active', [], 1_000);
+      await ready(helpers);
+      await received(helpers, 0, [`uia  ${b64('10')}`]);
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(helpers[0]!.kill).not.toHaveBeenCalled();
+
+      helpers[0]!.answer('ok []');
+      await slow;
+      await received(helpers, 0, [`uia  ${b64('10')}`, 'active']);
+      helpers[0]!.answer('ok null');
+      await expect(quick).resolves.toBe('null');
+    });
+
+    it('should give up on a helper that does not answer, and start a new one for the next command', async () => {
+      vi.useFakeTimers();
+      const helpers = fakeHelpers();
+      const win = new WinHelper();
+
+      const outcome = win.request('windows', [], 15_000).then(() => null, (error: Error) => error);
+      await ready(helpers);
+      await received(helpers, 0, ['windows']);
+      await vi.advanceTimersByTimeAsync(15_000);
+      vi.useRealTimers();
+
+      expect((await outcome)?.message).toContain('did not answer "windows"');
+      expect(helpers[0]!.kill).toHaveBeenCalled();
+
+      const next = win.request('active');
+      await ready(helpers, 1);
+      await received(helpers, 1, ['active']);
+      helpers[1]!.answer('ok null');
+      await expect(next).resolves.toBe('null');
+    });
+
+    it('should ignore a late answer from a helper that was already given up', async () => {
+      vi.useFakeTimers();
+      const helpers = fakeHelpers();
+      const win = new WinHelper();
+
+      const stuck = win.request('windows', [], 15_000).catch(() => {});
+      await ready(helpers);
+      await received(helpers, 0, ['windows']);
+      await vi.advanceTimersByTimeAsync(15_000);
+      vi.useRealTimers();
+      await stuck;
+
+      const next = win.request('monitors');
+      await ready(helpers, 1);
+      await received(helpers, 1, ['monitors']);
+      helpers[0]!.answer('ok [{"late":true}]'); // the old helper's answer arrives late
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      helpers[1]!.answer('ok []');
+
+      await expect(next).resolves.toBe('[]');
+    });
+
+    it('should fail the running command when the helper ends, and start a new one next time', async () => {
+      const helpers = fakeHelpers();
+      const win = new WinHelper();
+
+      const lost = win.request('uia', ['', '3']);
+      await ready(helpers);
+      await vi.waitFor(() => expect(helpers[0]!.commands).toHaveLength(1));
+      helpers[0]!.emit('exit', 3221225477, null);
+      await expect(lost).rejects.toThrow('Windows helper ended (code 3221225477)');
+
+      const next = win.request('active');
+      await ready(helpers, 1);
+      await received(helpers, 1, ['active']);
+      helpers[1]!.answer('ok null');
+      await expect(next).resolves.toBe('null');
+    });
+
+    it('should not keep the server alive', async () => {
+      const helpers = fakeHelpers();
+
+      const done = new WinHelper().request('active');
+      await ready(helpers);
+      await received(helpers, 0, ['active']);
+      helpers[0]!.answer('ok null');
+      await done;
+
+      expect(helpers[0]!.unref).toHaveBeenCalled();
+      expect(helpers[0]!.stdin.unref).toHaveBeenCalled();
+    });
+  });
+});
+
+describe('scripts/win_helper.cs', () => {
+  const source = readFileSync(fileURLToPath(new URL('../scripts/win_helper.cs', import.meta.url)), 'utf8');
+
+  // Each command keeps the DPI awareness of the per-call PowerShell script it replaces
+  it.each(['windows', 'active', 'focus', 'uia'])('should run %s DPI-unaware, like a fresh powershell.exe', (command) => {
+    expect(source).toMatch(new RegExp(`case "${command}":\\s*Unaware\\(\\);`));
+  });
+
+  it.each(['monitors', 'capture'])('should run %s per-monitor DPI aware, like the former capture', (command) => {
+    expect(source).toMatch(new RegExp(`case "${command}":\\s*PerMonitorAware\\(\\);`));
+  });
+});

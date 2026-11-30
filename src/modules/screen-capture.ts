@@ -1,8 +1,9 @@
 /**
  * ScreenCapture Module
  * Handles desktop and window screenshots using screenshot-desktop (macOS) + sharp.
- * On Windows, captures via PowerShell + GDI instead: screenshot-desktop's screenCapture bat
- * is quarantined by antivirus software (ThreatDown/Malwarebytes: RiskWare.ScreenCapture).
+ * On Windows, captures with GDI in CoDriver's Windows helper instead (win-helper.ts):
+ * screenshot-desktop's screenCapture bat is quarantined by antivirus software
+ * (ThreatDown/Malwarebytes: RiskWare.ScreenCapture).
  * On Linux (X11), screenshot-desktop captures through ImageMagick's `import` and lists the
  * outputs with xrandr.
  */
@@ -12,156 +13,23 @@ import sharp from 'sharp';
 import { readFileSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { execFile } from 'node:child_process';
 import { windowManager } from './window-manager.js';
-import { PS_FLAGS, PS_UTF8_OUTPUT, escapePowerShell } from './powershell.js';
+import { winHelper } from './win-helper.js';
 import { assertX11 } from './linux.js';
 import type { ScreenshotOptions, ScreenshotResult, DisplayInfo, Region, Coordinate } from '../types/index.js';
 
-/**
- * Monitor enumeration and capture in C# 5 (Windows PowerShell 5.1 Add-Type).
- * Mirrors screenshot-desktop's screenCapture.exe: per-monitor DPI aware (manifest True/PM),
- * so bounds are physical pixels matching the input coordinates, and the same `/list` format.
- */
-const SCREEN_TYPE = `
-Add-Type -ReferencedAssemblies System.Drawing -TypeDefinition @'
-using System;
-using System.Collections.Generic;
-using System.Drawing;
-using System.Drawing.Imaging;
-using System.Globalization;
-using System.Runtime.InteropServices;
-
-public static class CoDriverScreen {
-    [DllImport("user32.dll")]
-    static extern IntPtr SetThreadDpiAwarenessContext(IntPtr dpiContext);
-
-    [DllImport("user32.dll")]
-    static extern bool SetProcessDPIAware();
-
-    [DllImport("user32.dll")]
-    static extern bool EnumDisplayMonitors(IntPtr hdc, IntPtr lprcClip, MonitorEnumProc lpfnEnum, IntPtr dwData);
-
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-    static extern bool GetMonitorInfo(IntPtr hMonitor, ref MONITORINFOEX lpmi);
-
-    [DllImport("shcore.dll")]
-    static extern int GetDpiForMonitor(IntPtr hMonitor, int dpiType, out uint dpiX, out uint dpiY);
-
-    delegate bool MonitorEnumProc(IntPtr hMonitor, IntPtr hdcMonitor, ref RECT lprcMonitor, IntPtr dwData);
-
-    [StructLayout(LayoutKind.Sequential)]
-    struct RECT { public int Left, Top, Right, Bottom; }
-
-    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-    struct MONITORINFOEX {
-        public int Size;
-        public RECT Monitor;
-        public RECT Work;
-        public uint Flags;
-        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)]
-        public string DeviceName;
-    }
-
-    const uint MONITORINFOF_PRIMARY = 1;
-
-    class Monitor {
-        public string Name;
-        public RECT Bounds;
-        public bool Primary;
-        public float DpiScale;
-    }
-
-    static void BecomeDpiAware() {
-        try {
-            // PER_MONITOR_AWARE_V2 (Win10 1703+), then PER_MONITOR_AWARE (Win10 1607+)
-            if (SetThreadDpiAwarenessContext(new IntPtr(-4)) != IntPtr.Zero) return;
-            if (SetThreadDpiAwarenessContext(new IntPtr(-3)) != IntPtr.Zero) return;
-        } catch (EntryPointNotFoundException) { }
-        SetProcessDPIAware();
-    }
-
-    static List<Monitor> GetMonitors() {
-        var monitors = new List<Monitor>();
-        EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, (IntPtr hMonitor, IntPtr hdc, ref RECT rc, IntPtr data) => {
-            var mi = new MONITORINFOEX();
-            mi.Size = Marshal.SizeOf(typeof(MONITORINFOEX));
-            if (!GetMonitorInfo(hMonitor, ref mi)) return true;
-            uint dpiX = 96, dpiY = 96;
-            try { GetDpiForMonitor(hMonitor, 0, out dpiX, out dpiY); } catch (DllNotFoundException) { }
-            monitors.Add(new Monitor {
-                Name = mi.DeviceName,
-                Bounds = mi.Monitor,
-                Primary = (mi.Flags & MONITORINFOF_PRIMARY) != 0,
-                DpiScale = dpiX / 96f,
-            });
-            return true;
-        }, IntPtr.Zero);
-        return monitors;
-    }
-
-    // Lines: name;top;right;bottom;left;dpiScale
-    public static string List() {
-        BecomeDpiAware();
-        var lines = new List<string>();
-        foreach (var m in GetMonitors()) {
-            lines.Add(string.Format(CultureInfo.InvariantCulture, "{0};{1};{2};{3};{4};{5}",
-                m.Name, m.Bounds.Top, m.Bounds.Right, m.Bounds.Bottom, m.Bounds.Left, m.DpiScale));
-        }
-        return string.Join("\\n", lines);
-    }
-
-    // Capture one monitor (primary if deviceName is empty) to a PNG file; false if not found
-    public static bool Capture(string path, string deviceName) {
-        BecomeDpiAware();
-        Monitor target = null;
-        foreach (var m in GetMonitors()) {
-            bool match = deviceName.Length == 0
-                ? m.Primary
-                : string.Equals(m.Name, deviceName, StringComparison.OrdinalIgnoreCase);
-            if (match) { target = m; break; }
-        }
-        if (target == null) return false;
-
-        int width = target.Bounds.Right - target.Bounds.Left;
-        int height = target.Bounds.Bottom - target.Bounds.Top;
-        using (var bmp = new Bitmap(width, height, PixelFormat.Format32bppRgb))
-        using (var g = Graphics.FromImage(bmp)) {
-            g.CopyFromScreen(target.Bounds.Left, target.Bounds.Top, 0, 0, new Size(width, height));
-            bmp.Save(path, ImageFormat.Png);
-        }
-        return true;
-    }
-}
-'@
-`;
+/** A 4K PNG takes about 0.2 s in the helper; leave room for a slow disk or antivirus scan */
+const CAPTURE_TIMEOUT_MS = 30_000;
 
 /**
- * Run a call against the CoDriverScreen type in a hidden PowerShell and return its stdout.
- */
-function runScreenScript(call: string): Promise<string> {
-  return new Promise((resolve, reject) => {
-    execFile('powershell', [...PS_FLAGS, PS_UTF8_OUTPUT + SCREEN_TYPE + call], {
-      windowsHide: true,
-      timeout: 30000,
-    }, (err, stdout) => {
-      if (err) reject(err);
-      else resolve(String(stdout));
-    });
-  });
-}
-
-/**
- * Capture one display on Windows to a PNG file.
+ * Capture one display on Windows to a PNG file, through the Windows helper (GDI, per-monitor
+ * DPI aware like screenshot-desktop's former screenCapture.exe, so bounds are physical pixels).
  * Without deviceName the primary display is captured.
  */
 async function captureWindows(imgPath: string, deviceName?: string): Promise<void> {
-  const stdout = await runScreenScript(
-    `if (-not [CoDriverScreen]::Capture('${escapePowerShell(imgPath)}', '${escapePowerShell(deviceName ?? '')}')) ` +
-    `{ Write-Output 'Unable to capture image' }`
-  );
+  const answer = await winHelper.request('capture', [imgPath, deviceName ?? ''], CAPTURE_TIMEOUT_MS);
   // A display can disappear between listing and capturing
-  if (stdout.includes('Unable to capture image')) {
+  if (answer === 'not found') {
     throw new Error(`Failed to capture display ${deviceName}`);
   }
 }
@@ -176,22 +44,9 @@ interface Monitor {
   height: number;
 }
 
-/**
- * List monitors on Windows. Output lines: `\\.\DISPLAY1;top;right;bottom;left;dpiScale`.
- */
+/** List monitors on Windows, in virtual desktop coordinates (physical pixels) */
 async function listWindowsMonitors(): Promise<Monitor[]> {
-  const stdout = await runScreenScript('Write-Output ([CoDriverScreen]::List())');
-  return stdout
-    .split(/\r?\n/)
-    .map((line) => line.trim().split(';'))
-    .filter((parts) => parts.length >= 5 && parts[0].startsWith('\\\\.\\'))
-    .map(([name, top, right, bottom, left]) => ({
-      name: name!,
-      x: Number(left),
-      y: Number(top),
-      width: Number(right) - Number(left),
-      height: Number(bottom) - Number(top),
-    }));
+  return JSON.parse(await winHelper.request('monitors')) as Monitor[];
 }
 
 /**

@@ -1,7 +1,7 @@
 /**
  * Accessibility Module
  * macOS: JXA (JavaScript for Automation) via osascript
- * Windows: UI Automation via PowerShell + inline C# (System.Windows.Automation)
+ * Windows: UI Automation (System.Windows.Automation) in the long-running C# helper (win-helper.ts)
  * Linux (X11): AT-SPI via a Python helper script using pyatspi (scripts/atspi_tree.py)
  * Provides UI element enumeration with ref IDs for programmatic interaction.
  */
@@ -9,11 +9,14 @@
 import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { PS_FLAGS, PS_UTF8_OUTPUT, escapePowerShell } from './powershell.js';
+import { winHelper } from './win-helper.js';
 import { assertX11, runTool } from './linux.js';
 import type { UIElement, ReadUIOptions, RawUIElement, Region } from '../types/index.js';
 
 const execFileAsync = promisify(execFile);
+
+/** Large trees take a while; the former per-call PowerShell had the same limit */
+const UIA_TIMEOUT_MS = 60_000;
 
 /** AT-SPI helper script; two levels up from both src/modules and dist/modules */
 const ATSPI_SCRIPT = fileURLToPath(new URL('../../scripts/atspi_tree.py', import.meta.url));
@@ -212,126 +215,10 @@ export class AccessibilityReader {
   // --- Windows UIA Implementation ---
 
   private async readTreeUIA(windowTitle: string | undefined, maxDepth: number): Promise<RawUIElement[]> {
-    const safeTitle = windowTitle ? escapePowerShell(windowTitle) : '';
-
-    // PowerShell + inline C# using System.Windows.Automation
-    const script = `
-Add-Type -AssemblyName UIAutomationClient
-Add-Type -AssemblyName UIAutomationTypes
-Add-Type @'
-using System;
-using System.Collections.Generic;
-using System.Windows.Automation;
-using System.Runtime.InteropServices;
-
-public class UIAReader {
-    [DllImport("user32.dll")]
-    static extern IntPtr GetForegroundWindow();
-
-    public static string ReadTree(string windowTitle, int maxDepth) {
-        AutomationElement root;
-
-        if (string.IsNullOrEmpty(windowTitle)) {
-            // Get foreground window
-            IntPtr hwnd = GetForegroundWindow();
-            root = AutomationElement.FromHandle(hwnd);
-        } else {
-            // Find window by title substring
-            var desktop = AutomationElement.RootElement;
-            root = null;
-
-            var windows = desktop.FindAll(TreeScope.Children, Condition.TrueCondition);
-            foreach (AutomationElement win in windows) {
-                try {
-                    string name = win.Current.Name ?? "";
-                    if (name.IndexOf(windowTitle, StringComparison.OrdinalIgnoreCase) >= 0) {
-                        root = win;
-                        break;
-                    }
-                } catch {}
-            }
-
-            if (root == null) return "[]";
-        }
-
-        var results = new List<string>();
-        string json = ReadElement(root, 0, maxDepth);
-        if (json != null) results.Add(json);
-        return "[" + string.Join(",", results) + "]";
-    }
-
-    static string ReadElement(AutomationElement elem, int depth, int maxDepth) {
-        if (elem == null || depth > maxDepth) return null;
-
-        try {
-            var current = elem.Current;
-            string role = "Unknown";
-            if (current.ControlType != null && current.ControlType.ProgrammaticName != null)
-                role = current.ControlType.ProgrammaticName.Replace("ControlType.", "");
-            string title = (current.Name != null ? current.Name : "").Replace("\\\\", "\\\\\\\\").Replace("\\"", "\\\\\\"");
-            string desc = "";
-            try { string ht = current.HelpText; if (ht != null) desc = ht.Replace("\\\\", "\\\\\\\\").Replace("\\"", "\\\\\\""); } catch {}
-            bool enabled = current.IsEnabled;
-
-            string val = null;
-            try {
-                object pattern;
-                if (elem.TryGetCurrentPattern(ValuePattern.Pattern, out pattern)) {
-                    val = ((ValuePattern)pattern).Current.Value;
-                }
-            } catch {}
-            string valJson = val != null
-                ? "\\"" + val.Replace("\\\\", "\\\\\\\\").Replace("\\"", "\\\\\\"") + "\\""
-                : "null";
-
-            var rect = current.BoundingRectangle;
-            string posJson = !rect.IsEmpty
-                ? string.Format("[{0},{1}]", (int)rect.X, (int)rect.Y)
-                : "null";
-            string sizeJson = !rect.IsEmpty
-                ? string.Format("[{0},{1}]", (int)rect.Width, (int)rect.Height)
-                : "null";
-
-            // Read children
-            var childJsons = new List<string>();
-            if (depth < maxDepth) {
-                try {
-                    var children = elem.FindAll(TreeScope.Children, Condition.TrueCondition);
-                    foreach (AutomationElement child in children) {
-                        string childJson = ReadElement(child, depth + 1, maxDepth);
-                        if (childJson != null) childJsons.Add(childJson);
-                    }
-                } catch {}
-            }
-
-            return string.Format(
-                "{{\\"role\\":\\"{0}\\",\\"title\\":\\"{1}\\",\\"description\\":{2},\\"value\\":{3},\\"enabled\\":{4},\\"position\\":{5},\\"size\\":{6},\\"children\\":[{7}]}}",
-                role, title,
-                string.IsNullOrEmpty(desc) ? "null" : "\\"" + desc + "\\"",
-                valJson,
-                enabled ? "true" : "false",
-                posJson, sizeJson,
-                string.Join(",", childJsons)
-            );
-        } catch {
-            return null;
-        }
-    }
-}
-'@ -ReferencedAssemblies UIAutomationClient, UIAutomationTypes, WindowsBase
-Write-Output ([UIAReader]::ReadTree('${safeTitle}', ${maxDepth}))
-`;
-
     try {
-      const { stdout } = await execFileAsync('powershell', [...PS_FLAGS, PS_UTF8_OUTPUT + script], {
-        windowsHide: true,
-        maxBuffer: 10 * 1024 * 1024,
-        timeout: 60000,
-      });
-
-      const trimmed = stdout.trim();
-      if (!trimmed || trimmed === '[]') return [];
-      return JSON.parse(trimmed) as RawUIElement[];
+      // System.Windows.Automation in the Windows helper; the title goes in as an argument
+      const json = await winHelper.request('uia', [windowTitle ?? '', String(maxDepth)], UIA_TIMEOUT_MS);
+      return JSON.parse(json) as RawUIElement[];
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
       throw new Error(`Failed to read accessibility tree: ${msg}`);

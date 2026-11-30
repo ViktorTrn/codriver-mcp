@@ -1,0 +1,362 @@
+// Windows: CoDriver's long-running helper for windows, monitors, screenshots and UI Automation.
+//
+// Started once per server by win-helper.ts in a hidden Windows PowerShell, which compiles this
+// file with Add-Type (C# 5, .NET Framework). Before it, every call started a new PowerShell and
+// compiled its C# again: 0.3 to 0.9 s per call (measured on Windows 11).
+//
+// Protocol: "ready" once compiled, then one command per line on stdin, its arguments base64
+// encoded UTF-8 and separated by spaces, and one answer per line on stdout: "ok <payload>" or
+// "error <reason>". Ends at the end of stdin, so it never outlives the server.
+//
+// Each command runs with the DPI awareness its former PowerShell script had: window list, active
+// window, focus and UI Automation unaware (the default of a fresh powershell.exe), monitors and
+// capture per-monitor aware, so bounds are physical pixels like the input coordinates.
+
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Imaging;
+using System.Globalization;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Windows.Automation;
+
+public static class CoDriverWinHelper {
+    [DllImport("user32.dll")]
+    static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
+    [DllImport("user32.dll")]
+    static extern bool SetProcessDPIAware();
+    [DllImport("user32.dll")]
+    static extern bool EnumWindows(EnumWindowsProc proc, IntPtr lParam);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    static extern int GetWindowText(IntPtr hWnd, StringBuilder text, int maxCount);
+    [DllImport("user32.dll")]
+    static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
+    [DllImport("user32.dll")]
+    static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")]
+    static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
+    [DllImport("user32.dll")]
+    static extern bool IsWindowVisible(IntPtr hWnd);
+    [DllImport("user32.dll")]
+    static extern bool SetForegroundWindow(IntPtr hWnd);
+    [DllImport("user32.dll")]
+    static extern bool ShowWindow(IntPtr hWnd, int cmdShow);
+    [DllImport("user32.dll")]
+    static extern bool EnumDisplayMonitors(IntPtr hdc, IntPtr clip, MonitorEnumProc proc, IntPtr data);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    static extern bool GetMonitorInfo(IntPtr monitor, ref MONITORINFOEX info);
+
+    delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+    delegate bool MonitorEnumProc(IntPtr monitor, IntPtr hdc, ref RECT bounds, IntPtr data);
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct RECT { public int Left, Top, Right, Bottom; }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct MONITORINFOEX {
+        public int Size;
+        public RECT Monitor;
+        public RECT Work;
+        public uint Flags;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)]
+        public string DeviceName;
+    }
+
+    const uint MONITORINFOF_PRIMARY = 1;
+    const int SW_RESTORE = 9;
+    static readonly IntPtr DPI_UNAWARE = new IntPtr(-1);
+    static readonly IntPtr DPI_PER_MONITOR_AWARE = new IntPtr(-3);
+    static readonly IntPtr DPI_PER_MONITOR_AWARE_V2 = new IntPtr(-4);
+
+    public static void Run() {
+        var input = new StreamReader(Console.OpenStandardInput(), new UTF8Encoding(false));
+        var output = new StreamWriter(Console.OpenStandardOutput(), new UTF8Encoding(false));
+        output.NewLine = "\n";
+        output.AutoFlush = true;
+        output.WriteLine("ready");
+
+        string line;
+        while ((line = input.ReadLine()) != null) {
+            if (line.Length == 0) continue;
+            string answer;
+            try {
+                answer = "ok " + Execute(line.Split(' '));
+            } catch (Exception e) {
+                answer = "error " + OneLine(e is ArgumentException ? e.Message : e.GetType().Name + ": " + e.Message);
+            }
+            output.WriteLine(answer);
+        }
+    }
+
+    static string Execute(string[] parts) {
+        switch (parts[0]) {
+            case "windows":
+                Unaware();
+                return ListWindows();
+            case "active":
+                Unaware();
+                return ActiveWindow();
+            case "focus":
+                Unaware();
+                return Focus(Arg(parts, 1));
+            case "monitors":
+                PerMonitorAware();
+                return ListMonitors();
+            case "capture":
+                PerMonitorAware();
+                return Capture(Arg(parts, 1), Arg(parts, 2)) ? "captured" : "not found";
+            case "uia":
+                Unaware();
+                return ReadTree(Arg(parts, 1), int.Parse(Arg(parts, 2), CultureInfo.InvariantCulture));
+            default:
+                throw new ArgumentException("unknown command " + parts[0]);
+        }
+    }
+
+    static string Arg(string[] parts, int index) {
+        if (index >= parts.Length) throw new ArgumentException(parts[0] + " needs " + index + " argument(s)");
+        return Encoding.UTF8.GetString(Convert.FromBase64String(parts[index]));
+    }
+
+    // --- DPI awareness, per command ---
+
+    static void Unaware() {
+        try {
+            SetThreadDpiAwarenessContext(DPI_UNAWARE);
+        } catch (EntryPointNotFoundException) {
+            // Before Windows 10 1607 there is no per-thread awareness
+        }
+    }
+
+    static void PerMonitorAware() {
+        try {
+            if (SetThreadDpiAwarenessContext(DPI_PER_MONITOR_AWARE_V2) != IntPtr.Zero) return;
+            if (SetThreadDpiAwarenessContext(DPI_PER_MONITOR_AWARE) != IntPtr.Zero) return;
+        } catch (EntryPointNotFoundException) { }
+        SetProcessDPIAware();
+    }
+
+    // --- Windows ---
+
+    static string WindowTitle(IntPtr hWnd) {
+        var text = new StringBuilder(256);
+        GetWindowText(hWnd, text, text.Capacity);
+        return text.ToString();
+    }
+
+    /// Visible top-level windows with a title, front to back
+    static string ListWindows() {
+        IntPtr foreground = GetForegroundWindow();
+        // One process snapshot instead of a lookup per window
+        var processNames = new Dictionary<int, string>();
+        foreach (var process in Process.GetProcesses()) {
+            try { processNames[process.Id] = process.ProcessName; } catch { }
+            process.Dispose();
+        }
+
+        var entries = new List<string>();
+        EnumWindows((hWnd, lParam) => {
+            if (!IsWindowVisible(hWnd)) return true;
+            string title = WindowTitle(hWnd);
+            if (title.Length == 0) return true;
+
+            RECT rect;
+            GetWindowRect(hWnd, out rect);
+            uint pid;
+            GetWindowThreadProcessId(hWnd, out pid);
+            string processName;
+            if (!processNames.TryGetValue((int)pid, out processName)) processName = "";
+
+            entries.Add(string.Format(CultureInfo.InvariantCulture,
+                "{{\"processName\":{0},\"title\":{1},\"x\":{2},\"y\":{3},\"width\":{4},\"height\":{5},\"isFocused\":{6},\"windowId\":{7}}}",
+                Json(processName), Json(title), rect.Left, rect.Top, rect.Right - rect.Left, rect.Bottom - rect.Top,
+                hWnd == foreground ? "true" : "false", (int)hWnd));
+            return true;
+        }, IntPtr.Zero);
+        return "[" + string.Join(",", entries) + "]";
+    }
+
+    /// The foreground window as listed by ListWindows, or null when that would not list it
+    static string ActiveWindow() {
+        IntPtr foreground = GetForegroundWindow();
+        if (foreground == IntPtr.Zero || !IsWindowVisible(foreground)) return "null";
+        string title = WindowTitle(foreground);
+        if (title.Length == 0) return "null";
+        return "{\"id\":" + ((int)foreground).ToString(CultureInfo.InvariantCulture) + ",\"title\":" + Json(title) + "}";
+    }
+
+    /// Like the former Get-Process | Where-Object MainWindowTitle -like: first process by name
+    static string Focus(string title) {
+        Process[] processes = Process.GetProcesses();
+        Array.Sort(processes, (a, b) => {
+            int byName = string.Compare(a.ProcessName, b.ProcessName, StringComparison.OrdinalIgnoreCase);
+            return byName != 0 ? byName : a.Id.CompareTo(b.Id);
+        });
+        IntPtr target = IntPtr.Zero;
+        foreach (var process in processes) {
+            try {
+                if (target == IntPtr.Zero && process.MainWindowHandle != IntPtr.Zero
+                    && process.MainWindowTitle.IndexOf(title, StringComparison.OrdinalIgnoreCase) >= 0) {
+                    target = process.MainWindowHandle;
+                }
+            } catch {
+                // Processes of other users, or ended meanwhile
+            }
+            process.Dispose();
+        }
+        if (target == IntPtr.Zero) return "not found";
+        ShowWindow(target, SW_RESTORE);
+        SetForegroundWindow(target);
+        return "focused";
+    }
+
+    // --- Monitors and capture ---
+
+    class Monitor {
+        public string Name;
+        public RECT Bounds;
+        public bool Primary;
+    }
+
+    static List<Monitor> GetMonitors() {
+        var monitors = new List<Monitor>();
+        EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, (IntPtr handle, IntPtr hdc, ref RECT bounds, IntPtr data) => {
+            var info = new MONITORINFOEX();
+            info.Size = Marshal.SizeOf(typeof(MONITORINFOEX));
+            if (!GetMonitorInfo(handle, ref info)) return true;
+            var monitor = new Monitor();
+            monitor.Name = info.DeviceName;
+            monitor.Bounds = info.Monitor;
+            monitor.Primary = (info.Flags & MONITORINFOF_PRIMARY) != 0;
+            monitors.Add(monitor);
+            return true;
+        }, IntPtr.Zero);
+        return monitors;
+    }
+
+    static string ListMonitors() {
+        var entries = new List<string>();
+        foreach (var m in GetMonitors()) {
+            entries.Add(string.Format(CultureInfo.InvariantCulture,
+                "{{\"name\":{0},\"x\":{1},\"y\":{2},\"width\":{3},\"height\":{4}}}",
+                Json(m.Name), m.Bounds.Left, m.Bounds.Top, m.Bounds.Right - m.Bounds.Left, m.Bounds.Bottom - m.Bounds.Top));
+        }
+        return "[" + string.Join(",", entries) + "]";
+    }
+
+    /// One monitor (the primary one if deviceName is empty) as PNG file; false if it is not there
+    static bool Capture(string path, string deviceName) {
+        Monitor target = null;
+        foreach (var m in GetMonitors()) {
+            bool match = deviceName.Length == 0
+                ? m.Primary
+                : string.Equals(m.Name, deviceName, StringComparison.OrdinalIgnoreCase);
+            if (match) { target = m; break; }
+        }
+        if (target == null) return false;
+
+        int width = target.Bounds.Right - target.Bounds.Left;
+        int height = target.Bounds.Bottom - target.Bounds.Top;
+        using (var bitmap = new Bitmap(width, height, PixelFormat.Format32bppRgb))
+        using (var graphics = Graphics.FromImage(bitmap)) {
+            graphics.CopyFromScreen(target.Bounds.Left, target.Bounds.Top, 0, 0, new Size(width, height));
+            bitmap.Save(path, ImageFormat.Png);
+        }
+        return true;
+    }
+
+    // --- UI Automation ---
+
+    static string ReadTree(string windowTitle, int maxDepth) {
+        AutomationElement root = null;
+        if (windowTitle.Length == 0) {
+            root = AutomationElement.FromHandle(GetForegroundWindow());
+        } else {
+            var windows = AutomationElement.RootElement.FindAll(TreeScope.Children, Condition.TrueCondition);
+            foreach (AutomationElement window in windows) {
+                try {
+                    string name = window.Current.Name ?? "";
+                    if (name.IndexOf(windowTitle, StringComparison.OrdinalIgnoreCase) >= 0) {
+                        root = window;
+                        break;
+                    }
+                } catch { }
+            }
+            if (root == null) return "[]";
+        }
+        string json = ReadElement(root, 0, maxDepth);
+        return json != null ? "[" + json + "]" : "[]";
+    }
+
+    static string ReadElement(AutomationElement element, int depth, int maxDepth) {
+        if (element == null || depth > maxDepth) return null;
+        try {
+            var current = element.Current;
+            string role = "Unknown";
+            if (current.ControlType != null && current.ControlType.ProgrammaticName != null)
+                role = current.ControlType.ProgrammaticName.Replace("ControlType.", "");
+            string description = null;
+            try { description = current.HelpText; } catch { }
+
+            string value = null;
+            try {
+                object pattern;
+                if (element.TryGetCurrentPattern(ValuePattern.Pattern, out pattern)) {
+                    value = ((ValuePattern)pattern).Current.Value;
+                }
+            } catch { }
+
+            var rect = current.BoundingRectangle;
+            string position = rect.IsEmpty ? "null" : string.Format(CultureInfo.InvariantCulture, "[{0},{1}]", (int)rect.X, (int)rect.Y);
+            string size = rect.IsEmpty ? "null" : string.Format(CultureInfo.InvariantCulture, "[{0},{1}]", (int)rect.Width, (int)rect.Height);
+
+            var children = new List<string>();
+            if (depth < maxDepth) {
+                try {
+                    foreach (AutomationElement child in element.FindAll(TreeScope.Children, Condition.TrueCondition)) {
+                        string childJson = ReadElement(child, depth + 1, maxDepth);
+                        if (childJson != null) children.Add(childJson);
+                    }
+                } catch { }
+            }
+
+            return string.Format(
+                "{{\"role\":{0},\"title\":{1},\"description\":{2},\"value\":{3},\"enabled\":{4},\"position\":{5},\"size\":{6},\"children\":[{7}]}}",
+                Json(role), Json(current.Name ?? ""),
+                string.IsNullOrEmpty(description) ? "null" : Json(description),
+                value != null ? Json(value) : "null",
+                current.IsEnabled ? "true" : "false",
+                position, size, string.Join(",", children));
+        } catch {
+            return null;
+        }
+    }
+
+    // --- Output ---
+
+    /// A JSON string literal; control characters are escaped, so an answer stays on one line
+    static string Json(string text) {
+        var json = new StringBuilder(text.Length + 2);
+        json.Append('"');
+        foreach (char c in text) {
+            switch (c) {
+                case '"': json.Append("\\\""); break;
+                case '\\': json.Append("\\\\"); break;
+                default:
+                    // Also U+2028/U+2029; as char literals the C# 5 compiler takes them for line breaks
+                    if (c < ' ' || c == (char)0x2028 || c == (char)0x2029) json.AppendFormat("\\u{0:x4}", (int)c);
+                    else json.Append(c);
+                    break;
+            }
+        }
+        json.Append('"');
+        return json.ToString();
+    }
+
+    static string OneLine(string text) {
+        return text.Replace("\r", " ").Replace("\n", " ");
+    }
+}

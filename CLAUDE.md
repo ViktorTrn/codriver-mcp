@@ -17,10 +17,10 @@ Claude Code (Mac/Windows/Linux)
   |
 CoDriver MCP Server (macOS / Windows / Linux X11)
   |
-  +-- ScreenCapture       - screenshot-desktop (macOS, Linux) | PowerShell+GDI (Windows), sharp
+  +-- ScreenCapture       - screenshot-desktop (macOS, Linux) | C# helper, GDI (Windows), sharp
   +-- InputController     - Swift helper, CGEvent (macOS mouse + arrow keys) | robotjs (other keys; Windows, Linux) + xdotool type (Linux)
-  +-- WindowManager       - Swift helper, CoreGraphics + AppleScript (macOS) | PowerShell+Win32 (Windows) | wmctrl+xdotool+xwininfo/xprop (Linux)
-  +-- AccessibilityReader - JXA/osascript (macOS) | PowerShell+UIA (Windows) | pyatspi helper script (Linux)
+  +-- WindowManager       - Swift helper, CoreGraphics + AppleScript (macOS) | C# helper, Win32 (Windows) | wmctrl+xdotool+xwininfo/xprop (Linux)
+  +-- AccessibilityReader - JXA/osascript (macOS) | C# helper, UIA (Windows) | pyatspi helper script (Linux)
   +-- AppLauncher         - AppleScript (macOS) | PowerShell (Windows) | gtk-launch+pgrep+wmctrl (Linux)
   +-- OCR Engine          - tesseract.js (cross-platform)
   +-- ActivityIndicator   - blue border while tools run: AppKit helper (macOS) | Win32 helper via PowerShell (Windows) | GTK helper (Linux)
@@ -28,7 +28,11 @@ CoDriver MCP Server (macOS / Windows / Linux X11)
 
 ### Windows notes
 
-- Every PowerShell child process needs `windowsHide: true`, otherwise Claude Desktop opens a console window for it. C# for `Add-Type` is C# 5 (no `?.`, no `$"..."`).
+- Every PowerShell child process needs `windowsHide: true`, otherwise Claude Desktop opens a console window for it. C# for `Add-Type` is C# 5 (no `?.`, no `$"..."`); its compiler also takes the char literals `' '`/`' '` for line breaks ("newline in constant"), so compare those numerically.
+- Window list, active window, focus, monitors, screenshots and UI Automation go through one long-running C# helper, `scripts/win_helper.cs`, driven by `win-helper.ts`: Add-Type compiles it once in a hidden PowerShell (`winHelper.prepare()` at server start, about 0.4 s), then one command per line on stdin (arguments base64 encoded UTF-8), one answer per line (`ok <payload>` or `error <reason>`), exit on EOF. The PowerShell command reads the source with `[IO.File]::ReadAllText` instead of carrying it, for the command-line limit and the execution policy. Commands run one at a time; a timeout ends the helper and the next command starts a new one. `desktop_launch` (app-launcher.ts) still starts a PowerShell per call.
+- Measured on Win-Dev (Windows 11, 3 monitors), per-call PowerShell before, helper after: window list 670-730 ms to 14-20 ms, active window about 700 ms (it listed all windows) to under 1 ms, monitor list 320-340 ms to under 2 ms, 4K screenshot 890-920 ms to 255-295 ms, UI tree at depth 3 610-1060 ms to 250-400 ms. The answers equal those of the former scripts (window list, active window, monitors and a UI tree compared key by key).
+- Each helper command sets the DPI awareness its former script had: window list, active window, focus and UI Automation DPI-unaware (the default of a fresh powershell.exe, measured), monitors and capture per-monitor aware (`tests/win-helper.test.ts` checks the source). On scaled displays window rectangles are therefore logical and screenshots physical pixels, as before; not measured above 100 %.
+- Open: `desktop_windows` focus reports success even when Windows refuses `SetForegroundWindow` (foreground lock while the user works in another app): measured with the former script and the helper alike, the foreground window stayed. It also calls `ShowWindow(SW_RESTORE)`, which un-maximizes a maximized window. Both carried over unchanged.
 - The activity border helper (`scripts/activity_overlay.ps1`) is passed to `powershell -Command` as text, not run with `-File`: an execution policy set by group policy blocks script files regardless of `-ExecutionPolicy Bypass`, but not commands. The script therefore has to stay well below the Windows command-line limit of 32,767 characters.
 - Its strips are layered windows with `WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST`, no title, shown with `SetWindowPos(SWP_NOACTIVATE | SWP_SHOWWINDOW)`. Measured on Windows 11 (3 monitors): the foreground window and the `[*]` in `desktop_windows` stay unchanged, the strips do not appear in `desktop_windows`, `WindowFromPoint` and a real click at x=5 reach the window underneath.
 - `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` keeps the border out of the GDI screenshots (`CopyFromScreen`): edge pixels are identical with and without the border; without the affinity call they turn blue.
@@ -54,7 +58,7 @@ CoDriver MCP Server (macOS / Windows / Linux X11)
 - Window geometry comes from `xwininfo`/`xprop`, never from `wmctrl -G` or `xdotool getwindowgeometry`: both add the frame offset twice.
 - Text is typed with `xdotool type` (stdin), not robotjs: robotjs assumes a US layout on X11 (`@` becomes `q` on a German keyboard).
 - robotjs scrolls horizontally with the opposite sign on X11; `InputController.scroll` compensates.
-- `scripts/atspi_tree.py`, `scripts/activity_overlay.py`, (macOS) `scripts/activity_overlay.swift` and `scripts/mac_helper.swift`, and (Windows) `scripts/activity_overlay.ps1` are shipped in the npm package (`files`) and resolved relative to `src/modules` / `dist/modules`.
+- `scripts/atspi_tree.py`, `scripts/activity_overlay.py`, (macOS) `scripts/activity_overlay.swift` and `scripts/mac_helper.swift`, and (Windows) `scripts/activity_overlay.ps1` and `scripts/win_helper.cs` are shipped in the npm package (`files`) and resolved relative to `src/modules` / `dist/modules`.
 - The activity border (`activity-indicator.ts`) is created in `index.ts` and passed to `createServer`; tests call `createServer()` without it, so no overlay appears during test runs. It consists of override-redirect windows, so it never shows up in `wmctrl` listings or as the active window.
 
 ### Tech Stack
@@ -63,9 +67,9 @@ CoDriver MCP Server (macOS / Windows / Linux X11)
 |-------|------------|
 | Runtime | Node.js 22+ (engines; @types/node follows the minimum), CI on 22 and 24, TypeScript 5.7+ |
 | MCP SDK | @modelcontextprotocol/sdk v1.26 |
-| Screenshots | screenshot-desktop (macOS, Linux) / PowerShell+GDI (Windows) + sharp |
+| Screenshots | screenshot-desktop (macOS, Linux) / GDI in the C# helper (Windows) + sharp |
 | Input Control | @jitsi/robotjs v0.6.21 (+ xdotool for text on Linux) |
-| Window Mgmt | AppleScript/osascript (macOS), PowerShell (Windows), wmctrl/xdotool (Linux) |
+| Window Mgmt | AppleScript/osascript (macOS), C# helper via PowerShell (Windows), wmctrl/xdotool (Linux) |
 | Accessibility | Platform-native (Windows UIA, macOS AX, Linux AT-SPI via pyatspi) |
 | OCR Fallback | tesseract.js |
 | Testing | vitest |
@@ -81,6 +85,7 @@ src/
     screen-capture.ts         # Screenshot engine (screenshot-desktop / PowerShell+GDI + sharp)
     input-controller.ts       # Mouse + keyboard (@jitsi/robotjs; macOS mouse and arrow keys via mac-helper.ts)
     mac-helper.ts             # macOS: compiles and runs the Swift helper (scripts/mac_helper.swift)
+    win-helper.ts             # Windows: runs the C# helper (scripts/win_helper.cs) in one long-running PowerShell
     window-manager.ts         # Window enumeration + control (macOS: Swift helper + AppleScript)
     accessibility.ts          # UI Automation bridge (Phase 2)
     app-launcher.ts           # Launch / quit / is-running
@@ -100,6 +105,7 @@ scripts/
   activity_overlay.swift      # macOS: draws the activity border (AppKit), same stdin protocol
   activity_overlay.ps1        # Windows: draws the activity border (Win32 via Add-Type C#), same stdin protocol
   mac_helper.swift            # macOS: mouse/key events (long-running) and window list, app activation (one-shot)
+  win_helper.cs               # Windows: window list, focus, monitors, screenshots, UI Automation (long-running)
 tests/                        # Test files (vitest)
   helpers/linux.ts            # Fake Linux session + shell commands routed by name
   screen-capture.test.ts      # ScreenCapture tests

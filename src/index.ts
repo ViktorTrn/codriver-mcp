@@ -18,6 +18,7 @@ import { createServer } from './server.js';
 import { createActivityIndicator } from './modules/activity-indicator.js';
 import { prewarmSwift } from './modules/macos.js';
 import { macHelper } from './modules/mac-helper.js';
+import { winHelper } from './modules/win-helper.js';
 import { startHttpTransport } from './transport/streamable-http.js';
 
 interface CliArgs {
@@ -133,6 +134,9 @@ Remote Configuration (HTTP transport):
   // it (mac-helper.ts), and fill Swift's module cache for the activity border (macos.ts)
   macHelper.prepare();
   prewarmSwift();
+  // Windows, in the background: compile and start the window, screen and UI Automation helper
+  // (win-helper.ts), so the first tool call does not wait for it
+  winHelper.prepare();
 
   // Border around the screen while tools are running, see activity-indicator.ts
   const indicator = createActivityIndicator();

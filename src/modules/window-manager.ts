@@ -2,16 +2,16 @@
  * WindowManager Module
  * Handles window enumeration, focus, and management.
  * macOS: CoreGraphics via the Swift helper (listing, fallback focus) + AppleScript (focus).
- * Windows: PowerShell + inline C# (Win32 P/Invoke).
+ * Windows: Win32 P/Invoke in the long-running C# helper (win-helper.ts).
  * Linux (X11): wmctrl (listing, focus) + xdotool (active window) + xwininfo/xprop (geometry).
  */
 
 import { execFile } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
 import { promisify } from 'node:util';
-import { PS_FLAGS, PS_UTF8_OUTPUT, escapePowerShell } from './powershell.js';
 import { assertX11, exitCode, listX11Windows, runTool, windowIdArg } from './linux.js';
 import { macHelper } from './mac-helper.js';
+import { winHelper } from './win-helper.js';
 import type { ActiveWindow, WindowInfo } from '../types/index.js';
 
 const execFileAsync = promisify(execFile);
@@ -75,9 +75,14 @@ export class WindowManager {
 
   /**
    * The window that receives keyboard input, or null if none is active.
-   * Cheap on Linux (two xdotool calls); macOS and Windows list all windows to find it.
+   * Cheap on Linux (two xdotool calls) and Windows (one helper command, well under 1 ms);
+   * macOS lists all windows to find it.
    */
   async getActiveWindow(): Promise<ActiveWindow | null> {
+    if (process.platform === 'win32') {
+      // Same result as the focused entry of listWindows: visible and titled, or null
+      return JSON.parse(await winHelper.request('active')) as ActiveWindow | null;
+    }
     if (process.platform === 'linux') {
       assertX11();
       const id = await this.activeWindowIdLinux();
@@ -182,92 +187,8 @@ export class WindowManager {
   // --- Windows Implementation ---
 
   private async listWindowsWindows(): Promise<WindowInfo[]> {
-    // PowerShell + inline C# using P/Invoke for window enumeration
-    const script = `
-Add-Type @'
-using System;
-using System.Collections.Generic;
-using System.Diagnostics;
-using System.Runtime.InteropServices;
-using System.Text;
-
-public class WindowEnum {
-    [DllImport("user32.dll")]
-    static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
-
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-    static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
-
-    [DllImport("user32.dll")]
-    static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
-
-    [DllImport("user32.dll")]
-    static extern IntPtr GetForegroundWindow();
-
-    [DllImport("user32.dll")]
-    static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
-
-    [DllImport("user32.dll")]
-    static extern bool IsWindowVisible(IntPtr hWnd);
-
-    delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
-
-    [StructLayout(LayoutKind.Sequential)]
-    struct RECT { public int Left, Top, Right, Bottom; }
-
-    public static string ListWindows() {
-        var results = new List<string>();
-        IntPtr fg = GetForegroundWindow();
-
-        EnumWindows((hWnd, lParam) => {
-            if (!IsWindowVisible(hWnd)) return true;
-
-            var sb = new StringBuilder(256);
-            GetWindowText(hWnd, sb, sb.Capacity);
-            string title = sb.ToString();
-            if (string.IsNullOrEmpty(title)) return true;
-
-            RECT rect;
-            GetWindowRect(hWnd, out rect);
-
-            uint pid;
-            GetWindowThreadProcessId(hWnd, out pid);
-            string procName = "";
-            try { procName = Process.GetProcessById((int)pid).ProcessName; } catch {}
-
-            bool focused = hWnd == fg;
-            int w = rect.Right - rect.Left;
-            int h = rect.Bottom - rect.Top;
-
-            results.Add(string.Format(
-                "{{\\"processName\\":\\"{0}\\",\\"title\\":\\"{1}\\",\\"x\\":{2},\\"y\\":{3},\\"width\\":{4},\\"height\\":{5},\\"isFocused\\":{6},\\"windowId\\":{7}}}",
-                procName.Replace("\\\\","\\\\\\\\").Replace("\\"","\\\\\\""),
-                title.Replace("\\\\","\\\\\\\\").Replace("\\"","\\\\\\""),
-                rect.Left, rect.Top, w, h,
-                focused.ToString().ToLower(),
-                (int)hWnd
-            ));
-
-            return true;
-        }, IntPtr.Zero);
-
-        return "[" + string.Join(",", results) + "]";
-    }
-}
-'@
-Write-Output ([WindowEnum]::ListWindows())
-`;
-
     try {
-      const { stdout } = await execFileAsync('powershell', [...PS_FLAGS, PS_UTF8_OUTPUT + script], {
-        windowsHide: true,
-        timeout: 30000,
-      });
-
-      const trimmed = stdout.trim();
-      if (!trimmed || trimmed === '[]') return [];
-
-      const entries = JSON.parse(trimmed) as Array<{
+      const entries = JSON.parse(await winHelper.request('windows')) as Array<{
         processName: string;
         title: string;
         x: number;
@@ -295,49 +216,16 @@ Write-Output ([WindowEnum]::ListWindows())
   }
 
   private async focusWindowWindows(title: string): Promise<void> {
-    const safe = escapePowerShell(title);
-
-    const script = `
-Add-Type @'
-using System;
-using System.Runtime.InteropServices;
-
-public class WindowFocus {
-    [DllImport("user32.dll")]
-    public static extern bool SetForegroundWindow(IntPtr hWnd);
-
-    [DllImport("user32.dll")]
-    public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
-
-    public const int SW_RESTORE = 9;
-}
-'@
-
-$proc = Get-Process | Where-Object { $_.MainWindowTitle -like '*${safe}*' -and $_.MainWindowHandle -ne 0 } | Select-Object -First 1
-if ($proc) {
-    [WindowFocus]::ShowWindow($proc.MainWindowHandle, [WindowFocus]::SW_RESTORE)
-    [WindowFocus]::SetForegroundWindow($proc.MainWindowHandle)
-    Write-Output 'focused'
-} else {
-    Write-Output 'not found'
-}
-`;
-
+    let answer: string;
     try {
-      const { stdout } = await execFileAsync('powershell', [...PS_FLAGS, PS_UTF8_OUTPUT + script], {
-        windowsHide: true,
-        timeout: 10000,
-      });
-
-      if (stdout.trim() === 'not found') {
-        throw new Error(`Window with title containing "${title}" not found`);
-      }
+      // The title goes in as an argument, never into source code
+      answer = await winHelper.request('focus', [title]);
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
-      if (msg.includes('not found')) {
-        throw error;
-      }
       throw new Error(`Failed to focus window: ${msg}`);
+    }
+    if (answer === 'not found') {
+      throw new Error(`Window with title containing "${title}" not found`);
     }
   }
 

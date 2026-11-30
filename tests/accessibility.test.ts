@@ -5,11 +5,23 @@ vi.mock('node:child_process', () => ({
   execFile: vi.fn(),
 }));
 
+// Windows reads UI Automation in the long-running C# helper
+vi.mock('../src/modules/win-helper.js', () => ({
+  winHelper: { request: vi.fn() },
+}));
+
 import { execFile } from 'node:child_process';
 import { AccessibilityReader } from '../src/modules/accessibility.js';
+import { winHelper } from '../src/modules/win-helper.js';
 import { callsOf, exitError, mockCommands, stubLinux } from './helpers/linux.js';
 
 const mockExecFile = vi.mocked(execFile);
+const mockRequest = vi.mocked(winHelper.request);
+
+/** Answer the Windows helper's uia command with this tree */
+function mockUiaResponse(tree: unknown) {
+  mockRequest.mockResolvedValue(JSON.stringify(tree));
+}
 
 // Helper to mock osascript/powershell response
 function mockExecResponse(jsonData: unknown) {
@@ -439,7 +451,7 @@ describe('AccessibilityReader', () => {
 
     describe('readUI', () => {
       it('should parse UIA output into UIElement tree with refs', async () => {
-        mockExecResponse(sampleTreeWindows);
+        mockUiaResponse(sampleTreeWindows);
 
         const elements = await reader.readUI();
 
@@ -449,21 +461,18 @@ describe('AccessibilityReader', () => {
         expect(elements[0].children).toBeDefined();
       });
 
-      it('should call powershell on Windows', async () => {
-        mockExecResponse(sampleTreeWindows);
+      it('should ask the Windows helper for the foreground window, with the depth', async () => {
+        mockUiaResponse(sampleTreeWindows);
 
         await reader.readUI();
 
-        expect(mockExecFile).toHaveBeenCalledWith(
-          'powershell',
-          expect.arrayContaining(['-NoProfile', '-NonInteractive']),
-          expect.objectContaining({ windowsHide: true }),
-          expect.any(Function)
-        );
+        expect(mockRequest).toHaveBeenCalledWith('uia', ['', '10'], 60000);
+        // No PowerShell started per call any more
+        expect(mockExecFile).not.toHaveBeenCalled();
       });
 
       it('should convert Windows UIA roles to friendly names', async () => {
-        mockExecResponse(sampleTreeWindows);
+        mockUiaResponse(sampleTreeWindows);
 
         const elements = await reader.readUI();
 
@@ -474,7 +483,7 @@ describe('AccessibilityReader', () => {
       });
 
       it('should filter for interactive elements (Windows roles)', async () => {
-        mockExecResponse(sampleTreeWindows);
+        mockUiaResponse(sampleTreeWindows);
 
         const elements = await reader.readUI({ filter: 'interactive' });
 
@@ -492,25 +501,23 @@ describe('AccessibilityReader', () => {
         expect(allRoles).toContain('textfield');
       });
 
-      it('should pass window title to PowerShell script', async () => {
-        mockExecResponse([]);
+      it('should pass the window title on as it is', async () => {
+        mockUiaResponse([]);
 
-        await reader.readUI({ windowTitle: 'Notepad' });
+        await reader.readUI({ windowTitle: 'Viktor’s "Notizen"', depth: 3 });
 
-        const args = mockExecFile.mock.calls[0][1] as string[];
-        const script = args[args.length - 1];
-        expect(script).toContain('Notepad');
+        expect(mockRequest).toHaveBeenCalledWith('uia', ['Viktor’s "Notizen"', '3'], 60000);
       });
 
       it('should handle empty tree', async () => {
-        mockExecResponse([]);
+        mockUiaResponse([]);
 
         const elements = await reader.readUI();
         expect(elements).toHaveLength(0);
       });
 
-      it('should throw on PowerShell error', async () => {
-        mockExecError('PowerShell error');
+      it('should report a helper failure', async () => {
+        mockRequest.mockRejectedValue(new Error('CoDriver: the Windows helper did not answer "uia".'));
 
         await expect(reader.readUI()).rejects.toThrow('Failed to read accessibility tree');
       });
@@ -518,7 +525,7 @@ describe('AccessibilityReader', () => {
 
     describe('getElementByRef / getElementCenter (Windows)', () => {
       it('should cache Windows UIA elements by ref', async () => {
-        mockExecResponse(sampleTreeWindows);
+        mockUiaResponse(sampleTreeWindows);
         await reader.readUI();
 
         // ref_1 = Save button (first leaf in depth-first)
@@ -529,7 +536,7 @@ describe('AccessibilityReader', () => {
       });
 
       it('should calculate element center for Windows UIA elements', async () => {
-        mockExecResponse(sampleTreeWindows);
+        mockUiaResponse(sampleTreeWindows);
         await reader.readUI();
 
         // ref_1 = Save button at position [100, 5] size [80, 28]
@@ -542,7 +549,7 @@ describe('AccessibilityReader', () => {
 
     describe('findElements (Windows)', () => {
       it('should find elements by name in Windows UIA tree', async () => {
-        mockExecResponse(sampleTreeWindows);
+        mockUiaResponse(sampleTreeWindows);
         const elements = await reader.readUI();
 
         const matches = reader.findElements(elements, 'Save');
@@ -551,7 +558,7 @@ describe('AccessibilityReader', () => {
       });
 
       it('should find elements by friendly role', async () => {
-        mockExecResponse(sampleTreeWindows);
+        mockUiaResponse(sampleTreeWindows);
         const elements = await reader.readUI();
 
         const matches = reader.findElements(elements, 'button');

@@ -258,10 +258,10 @@ CoDriver MCP Server (Node.js/TypeScript)
   |     +-- desktop_displays     Monitor listing
   |
   +-- Modules
-        +-- ScreenCapture       screenshot-desktop (macOS, Linux) | PowerShell + GDI (Windows), sharp
+        +-- ScreenCapture       screenshot-desktop (macOS, Linux) | C# helper, GDI (Windows), sharp
         +-- InputController     Swift/CGEvent (macOS) | robotjs (Windows, Linux) + xdotool for text (Linux)
-        +-- WindowManager       Swift/CoreGraphics (macOS) | PowerShell+Win32 (Windows) | wmctrl+xdotool (Linux)
-        +-- AccessibilityReader JXA/osascript (macOS) | PowerShell+UIA (Windows) | pyatspi helper (Linux)
+        +-- WindowManager       Swift/CoreGraphics (macOS) | C# helper, Win32 (Windows) | wmctrl+xdotool (Linux)
+        +-- AccessibilityReader JXA/osascript (macOS) | C# helper, UIA (Windows) | pyatspi helper (Linux)
         +-- AppLauncher         AppleScript (macOS) | PowerShell (Windows) | gtk-launch+pgrep+wmctrl (Linux)
         +-- OcrEngine           tesseract.js (cross-platform)
 ```
@@ -272,11 +272,11 @@ CoDriver MCP Server (Node.js/TypeScript)
 |-----------|-------|---------|-------------|
 | Runtime | Node.js 22 or 24 LTS, TypeScript 5.7+ strict | same | same |
 | MCP SDK | @modelcontextprotocol/sdk v1.26 | same | same |
-| Screenshots | screenshot-desktop + sharp | PowerShell + GDI (no helper exe, antivirus-safe) + sharp | screenshot-desktop (ImageMagick `import`, xrandr) + sharp |
+| Screenshots | screenshot-desktop + sharp | GDI in `scripts/win_helper.cs`, compiled by PowerShell at start (no helper exe, antivirus-safe) + sharp | screenshot-desktop (ImageMagick `import`, xrandr) + sharp |
 | Mouse Input | Swift/CGEvent | @jitsi/robotjs | @jitsi/robotjs (XTest) |
 | Keyboard Input | @jitsi/robotjs | same | @jitsi/robotjs for keys, `xdotool type` for text |
-| Accessibility | JXA / osascript | PowerShell + UI Automation (System.Windows.Automation) | AT-SPI via `scripts/atspi_tree.py` (pyatspi) |
-| Window Management | Swift/CoreGraphics | PowerShell + Win32 P/Invoke | wmctrl, xdotool, xwininfo, xprop |
+| Accessibility | JXA / osascript | UI Automation (System.Windows.Automation) in the same C# helper | AT-SPI via `scripts/atspi_tree.py` (pyatspi) |
+| Window Management | Swift/CoreGraphics | Win32 P/Invoke in the same C# helper | wmctrl, xdotool, xwininfo, xprop |
 | App Launcher | AppleScript / osascript | PowerShell (Start-Process / Stop-Process) | gtk-launch, pgrep, wmctrl |
 | OCR | tesseract.js | same | same |
 | HTTP Transport | Express + StreamableHTTPServerTransport | same | same |

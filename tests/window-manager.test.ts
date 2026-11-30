@@ -15,16 +15,23 @@ vi.mock('../src/modules/mac-helper.js', () => ({
   macHelper: { query: vi.fn() },
 }));
 
+// Windows asks the long-running C# helper
+vi.mock('../src/modules/win-helper.js', () => ({
+  winHelper: { request: vi.fn() },
+}));
+
 import { execFile } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
 import { WindowManager, parseExtents, parseXwininfo } from '../src/modules/window-manager.js';
 import { macHelper } from '../src/modules/mac-helper.js';
+import { winHelper } from '../src/modules/win-helper.js';
 import { callsOf, exitError, mockCommands, stubLinux } from './helpers/linux.js';
 import type { Responder } from './helpers/linux.js';
 
 const mockExecFile = vi.mocked(execFile);
 const mockReadFile = vi.mocked(readFile);
 const mockQuery = vi.mocked(macHelper.query);
+const mockRequest = vi.mocked(winHelper.request);
 
 function mockExecSuccess(stdout: string) {
   mockExecFile.mockImplementation((cmd, _args, _opts, callback) => {
@@ -163,8 +170,8 @@ describe('WindowManager', () => {
     });
 
     describe('listWindows', () => {
-      it('should parse PowerShell JSON output into WindowInfo array', async () => {
-        mockExecSuccess(JSON.stringify(sampleWindows));
+      it('should parse the helper\'s JSON window list into WindowInfo array', async () => {
+        mockRequest.mockResolvedValue(JSON.stringify(sampleWindows));
 
         const windows = await wm.listWindows();
 
@@ -180,54 +187,60 @@ describe('WindowManager', () => {
           isFocused: true,
         });
 
-        expect(mockExecFile).toHaveBeenCalledWith(
-          'powershell',
-          expect.arrayContaining(['-NoProfile', '-NonInteractive']),
-          expect.objectContaining({ timeout: 30000, windowsHide: true }),
-          expect.any(Function)
-        );
-      });
-
-      it('should switch PowerShell output to UTF-8 so umlauts survive', async () => {
-        mockExecSuccess('[]');
-
-        await wm.listWindows();
-
-        const args = mockExecFile.mock.calls[0]![1] as string[];
-        expect(args[args.length - 1]).toMatch(/^\[Console\]::OutputEncoding = New-Object System\.Text\.UTF8Encoding \$false/);
+        expect(mockRequest).toHaveBeenCalledWith('windows');
+        // No PowerShell started per call any more
+        expect(mockExecFile).not.toHaveBeenCalled();
       });
 
       it('should return empty array for no windows', async () => {
-        mockExecSuccess('[]');
+        mockRequest.mockResolvedValue('[]');
 
         const windows = await wm.listWindows();
         expect(windows).toHaveLength(0);
       });
 
-      it('should throw on PowerShell error', async () => {
-        mockExecError('PowerShell error');
+      it('should report a helper failure', async () => {
+        mockRequest.mockRejectedValue(new Error('CoDriver could not start its Windows helper (code 1)'));
 
-        await expect(wm.listWindows()).rejects.toThrow('Failed to list windows');
+        await expect(wm.listWindows()).rejects.toThrow('Failed to list windows: CoDriver could not start');
+      });
+    });
+
+    describe('getActiveWindow', () => {
+      it('should ask the helper for the foreground window instead of listing all windows', async () => {
+        mockRequest.mockResolvedValue('{"id":42,"title":"Rechner"}');
+
+        await expect(wm.getActiveWindow()).resolves.toEqual({ id: 42, title: 'Rechner' });
+        expect(mockRequest).toHaveBeenCalledWith('active');
+        expect(mockRequest).not.toHaveBeenCalledWith('windows');
+      });
+
+      it('should return null when no listed window is active', async () => {
+        mockRequest.mockResolvedValue('null');
+
+        await expect(wm.getActiveWindow()).resolves.toBeNull();
       });
     });
 
     describe('focusWindow', () => {
-      it('should focus window via PowerShell', async () => {
-        mockExecSuccess('focused');
+      it('should focus the window through the helper, the title passed as an argument', async () => {
+        mockRequest.mockResolvedValue('focused');
 
-        await expect(wm.focusWindow('Notepad')).resolves.toBeUndefined();
-        expect(mockExecFile).toHaveBeenCalledWith(
-          'powershell',
-          expect.arrayContaining(['-NoProfile']),
-          expect.objectContaining({ windowsHide: true }),
-          expect.any(Function)
-        );
+        await expect(wm.focusWindow('Viktor’s "Notizen"')).resolves.toBeUndefined();
+        expect(mockRequest).toHaveBeenCalledWith('focus', ['Viktor’s "Notizen"']);
+        expect(mockExecFile).not.toHaveBeenCalled();
       });
 
       it('should throw when window not found', async () => {
-        mockExecSuccess('not found');
+        mockRequest.mockResolvedValue('not found');
 
-        await expect(wm.focusWindow('NonExistent')).rejects.toThrow('not found');
+        await expect(wm.focusWindow('NonExistent')).rejects.toThrow('Window with title containing "NonExistent" not found');
+      });
+
+      it('should report a helper failure', async () => {
+        mockRequest.mockRejectedValue(new Error('CoDriver: the Windows helper did not answer "focus".'));
+
+        await expect(wm.focusWindow('Notepad')).rejects.toThrow('Failed to focus window');
       });
     });
   });
