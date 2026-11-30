@@ -38,25 +38,28 @@ async function captureWindows(imgPath: string, deviceName?: string): Promise<voi
 const REMOVE_RETRY_MS = 2_000;
 
 /**
- * Remove a capture file. After a timeout the helper is being ended and may still hold the file
- * it was writing (EBUSY), so that one is removed a little later.
+ * Remove a capture file. After a failed capture (a timeout, for one) the helper may still be
+ * ending: it can hold the file it was writing (EBUSY) or even write it yet, so then it is
+ * removed once more a little later.
  */
-function removeCapture(path: string): void {
-  try {
-    unlinkSync(path);
-  } catch (error) {
-    // Never written
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
-    setTimeout(() => {
-      try {
-        unlinkSync(path);
-      } catch (retryError) {
-        if ((retryError as NodeJS.ErrnoException).code !== 'ENOENT') {
-          console.error(`CoDriver: could not remove the screenshot file ${path}: ${(retryError as Error).message}`);
-        }
-      }
-    }, REMOVE_RETRY_MS).unref();
-  }
+function removeCapture(path: string, captureFailed: boolean): void {
+  const remove = (): void => {
+    try {
+      unlinkSync(path);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+      if (!captureFailed) throw error;
+    }
+  };
+  remove();
+  if (!captureFailed) return;
+  setTimeout(() => {
+    try {
+      remove();
+    } catch (error) {
+      console.error(`CoDriver: could not remove the screenshot file ${path}: ${(error as Error).message}`);
+    }
+  }, REMOVE_RETRY_MS).unref();
 }
 
 /** Monitor in virtual desktop coordinates (physical pixels) */
@@ -156,12 +159,14 @@ export class ScreenCapture {
       }
 
       const imgPath = join(tmpdir(), `codriver_screenshot_${Date.now()}.png`);
+      let captured = false;
       try {
         await captureWindows(imgPath, deviceName);
         buffer = readFileSync(imgPath);
+        captured = true;
       } finally {
         // Also after a failed or timed-out capture: a partial file may hold screen content
-        removeCapture(imgPath);
+        removeCapture(imgPath, !captured);
       }
     } else if (process.platform === 'linux') {
       assertX11();

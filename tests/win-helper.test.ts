@@ -195,8 +195,12 @@ describe('WinHelper', () => {
         expect(mockSpawn).toHaveBeenCalledTimes(1);
       });
 
-      it('should leave the helper alone for a while after a failed start, unlike a real command', async () => {
-        vi.useFakeTimers();
+      // The pause is measured with performance.now(), which a wall clock set back cannot stretch
+      const fakeClock = () =>
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date', 'performance'] });
+
+      it('should start at most once in 30 s after a failed start, unlike a real command', async () => {
+        fakeClock();
         const helpers = fakeHelpers();
         const win = new WinHelper();
 
@@ -216,6 +220,24 @@ describe('WinHelper', () => {
         void win.request('windows').catch(() => {});
         await vi.advanceTimersByTimeAsync(10);
         expect(mockSpawn).toHaveBeenCalledTimes(3);
+      });
+
+      it('should not restart on every input a helper that keeps getting ended after its start', async () => {
+        fakeClock();
+        const helpers = fakeHelpers();
+        const win = new WinHelper();
+
+        win.wake();
+        helpers[0]!.answer('ready');
+        await vi.advanceTimersByTimeAsync(10);
+        expect(win.isIdle()).toBe(true);
+        helpers[0]!.emit('exit', 1, null); // antivirus ends it
+
+        win.wake();
+        expect(mockSpawn).toHaveBeenCalledTimes(1);
+        await vi.advanceTimersByTimeAsync(30_000);
+        win.wake();
+        expect(mockSpawn).toHaveBeenCalledTimes(2);
       });
     });
 

@@ -85,10 +85,9 @@ export class WindowManager {
   async getActiveWindow({ ifIdle = false }: { ifIdle?: boolean } = {}): Promise<ActiveWindow | null> {
     if (process.platform === 'win32') {
       if (ifIdle) {
-        // Only when it can answer at once: never wait for a start or a long UI Automation read,
-        // and never start a helper that might not start
+        // Only when it can answer at once: never wait for a start or a long UI Automation read
         if (!winHelper.isIdle()) {
-          // Started in the background, so the next lookup finds it running
+          // Started in the background (at most once in 30 s), so a later lookup finds it running
           winHelper.wake();
           throw new Error('The Windows helper is not idle.');
         }

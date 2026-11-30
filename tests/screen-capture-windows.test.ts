@@ -88,6 +88,9 @@ describe('ScreenCapture on Windows', () => {
   });
 
   afterEach(() => {
+    // Also when a test fails before it switches them back itself
+    vi.useRealTimers();
+    vi.mocked(unlinkSync).mockReset();
     vi.unstubAllGlobals();
   });
 
@@ -241,16 +244,29 @@ describe('ScreenCapture on Windows', () => {
       expect(vi.mocked(unlinkSync).mock.calls[1]![0]).toBe(captureCall().path);
     });
 
-    it('should not try again when the capture file was never written', async () => {
+    it('should look again after a failed capture, which an ended helper may still write', async () => {
       vi.useFakeTimers();
+      vi.spyOn(console, 'error').mockImplementation(() => {});
       mockHelper('not found');
-      vi.mocked(unlinkSync).mockImplementationOnce(() => {
+      const missing = () => {
         throw Object.assign(new Error('ENOENT: no such file or directory'), { code: 'ENOENT' });
-      });
+      };
+      vi.mocked(unlinkSync).mockImplementation(missing);
 
       await expect(capture.capture({ screen: 0 })).rejects.toThrow('Failed to capture display');
       await vi.advanceTimersByTimeAsync(5000);
-      vi.useRealTimers();
+
+      expect(unlinkSync).toHaveBeenCalledTimes(2);
+      // Nothing there either time: no message
+      expect(console.error).not.toHaveBeenCalled();
+    });
+
+    it('should not look again after a capture that worked', async () => {
+      vi.useFakeTimers();
+      mockHelper();
+
+      await capture.capture({ screen: 0 });
+      await vi.advanceTimersByTimeAsync(5000);
 
       expect(unlinkSync).toHaveBeenCalledTimes(1);
     });

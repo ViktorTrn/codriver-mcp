@@ -80,8 +80,8 @@ export class WinHelper {
   private queue: Promise<unknown> = Promise.resolve();
   /** Commands queued or running */
   private queued = 0;
-  /** When a start last failed; wake() leaves the helper alone for a while after that */
-  private failedAt = Number.NEGATIVE_INFINITY;
+  /** When the last start began (performance.now(), which no clock change moves) */
+  private startedAt = Number.NEGATIVE_INFINITY;
 
   /** Start and compile in the background at server start, so the first tool call does not wait */
   prepare(): void {
@@ -91,20 +91,20 @@ export class WinHelper {
   }
 
   /**
-   * Start the helper in the background unless it runs, is starting, or failed to start less than
-   * RESTART_PAUSE_MS ago. For lookups that only add information: they must not start a
-   * PowerShell on every click where it cannot start (Constrained Language Mode, for one).
-   * Commands the user asked for (request) always try at once.
+   * Start the helper in the background unless it runs, is starting, or a start began less than
+   * RESTART_PAUSE_MS ago, however it went. For lookups that only add information: they must not
+   * start a PowerShell on every click where it cannot start (Constrained Language Mode) or keeps
+   * being ended (antivirus). Commands the user asked for (request) always try at once.
    */
   wake(): void {
-    if (this.started || Date.now() - this.failedAt < RESTART_PAUSE_MS) return;
+    if (this.started || performance.now() - this.startedAt < RESTART_PAUSE_MS) return;
     this.helper().catch(() => {});
   }
 
   /**
    * Whether the helper is running and has nothing to do, so a command would be answered at once.
-   * Lookups that only add information (the active window around input) ask first, instead of
-   * waiting for a start or a long UI Automation read, or starting a helper that cannot start.
+   * Lookups that only add information (the active window around input) ask first instead of
+   * waiting for a start or a long UI Automation read, and call wake() when it is not running.
    */
   isIdle(): boolean {
     return this.child !== null && this.starting === null && this.queued === 0;
@@ -122,7 +122,11 @@ export class WinHelper {
   }
 
   private async write(command: string, line: string, timeoutMs: number): Promise<string> {
-    const child = await this.helper();
+    const started = this.helper();
+    // A command waits for this start now: its timeout keeps the process alive, as the command's
+    // own timeout does; a start in the background (prepare, wake) does not
+    this.starting?.timer.ref();
+    const child = await started;
     return new Promise<string>((resolve, reject) => {
       const timer = setTimeout(() => {
         // A helper that does not answer is stuck: end it, the next command starts a fresh one
@@ -141,13 +145,13 @@ export class WinHelper {
       // Whatever made it fail (spawn throws for EPERM, for one), the next command tries again
       started.catch(() => {
         if (this.started === started) this.started = null;
-        this.failedAt = Date.now();
       });
     }
     return this.started;
   }
 
   private start(): Promise<Helper> {
+    this.startedAt = performance.now();
     return new Promise<Helper>((resolve, reject) => {
       const child = spawn('powershell', [...PS_FLAGS, BOOTSTRAP], {
         stdio: ['pipe', 'pipe', 'pipe'],
@@ -165,6 +169,9 @@ export class WinHelper {
       const timer = setTimeout(() => {
         this.stop(child, new Error('CoDriver: the Windows helper did not get ready.'));
       }, STARTUP_TIMEOUT_MS);
+      // A start in the background must not keep the server alive once the client is gone;
+      // write() refs the timer when a command waits for the start
+      timer.unref();
       this.starting = {
         resolve: () => resolve(child),
         reject,
