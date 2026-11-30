@@ -96,7 +96,7 @@ Options:
 
 Environment Variables:
   CODRIVER_API_KEY            API key for HTTP transport authentication
-  CODRIVER_INDICATOR          Set to "off" to disable the blue border shown while CoDriver works (macOS, Linux)
+  CODRIVER_INDICATOR          Set to "off" to disable the blue border shown while CoDriver works
   CODRIVER_INDICATOR_IDLE_MS  How long the border stays after the last tool call (default: 15000)
 
 Configuration in Claude Code (~/.claude/settings.json):
@@ -134,7 +134,7 @@ Remote Configuration (HTTP transport):
   macHelper.prepare();
   prewarmSwift();
 
-  // Border around the screen while tools are running (macOS, Linux), see activity-indicator.ts
+  // Border around the screen while tools are running, see activity-indicator.ts
   const indicator = createActivityIndicator();
   if (indicator) process.once('exit', () => indicator.dispose());
 

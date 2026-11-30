@@ -47,3 +47,12 @@ jobs:
           "$RUNNER_TEMP/mac_helper" selftest
           test "$(printf 'bogus\n' | "$RUNNER_TEMP/mac_helper")" = "error unknown command bogus"
           "$RUNNER_TEMP/mac_helper" windows | node -e "JSON.parse(require('fs').readFileSync(0, 'utf8'))"
+
+      # Likewise, Add-Type compiles the Windows helper's C# only at run time; with empty stdin
+      # the helper compiles, starts and ends at once, without showing anything
+      - name: Check Windows helper
+        if: runner.os == 'Windows' && matrix.node == 24
+        shell: pwsh
+        run: |
+          '' | powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/activity_overlay.ps1
+          if ($LASTEXITCODE -ne 0) { exit 1 }

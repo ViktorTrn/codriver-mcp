@@ -111,11 +111,12 @@ never takes the focus.
 |----------|----------|-------|---------------------------|
 | macOS | `scripts/activity_overlay.swift` (AppKit) | The Swift toolchain (`xcode-select --install`), which CoDriver's mouse control needs anyway | No, the border is marked as not capturable |
 | Linux (X11) | `scripts/activity_overlay.py` (GTK 3) | `python3-gi` and `gir1.2-gtk-3.0`, both part of a standard Mint/Ubuntu desktop | Yes |
-| Windows | Not available yet | | |
+| Windows | `scripts/activity_overlay.ps1` (Win32 layered windows) | Windows PowerShell 5.1, part of Windows 10 and 11 | No, the border is excluded from capture (Windows 10 version 2004 or later) |
 
 Without its requirements, or on Linux without a compositor's transparency, CoDriver works as
-before (no border, or a thin solid one). On macOS the first border of a session appears after a
-few seconds, while Swift compiles the helper.
+before (no border, or a thin solid one). The first border of a session appears after a short
+delay while the helper is compiled: a few seconds on macOS (Swift), about a second on Windows
+(PowerShell).
 
 | Variable | Effect |
 |----------|--------|

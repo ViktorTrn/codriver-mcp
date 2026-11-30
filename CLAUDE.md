@@ -23,8 +23,18 @@ CoDriver MCP Server (macOS / Windows / Linux X11)
   +-- AccessibilityReader - JXA/osascript (macOS) | PowerShell+UIA (Windows) | pyatspi helper script (Linux)
   +-- AppLauncher         - AppleScript (macOS) | PowerShell (Windows) | gtk-launch+pgrep+wmctrl (Linux)
   +-- OCR Engine          - tesseract.js (cross-platform)
-  +-- ActivityIndicator   - blue border while tools run: AppKit helper (macOS) | GTK helper (Linux)
+  +-- ActivityIndicator   - blue border while tools run: AppKit helper (macOS) | Win32 helper via PowerShell (Windows) | GTK helper (Linux)
 ```
+
+### Windows notes
+
+- Every PowerShell child process needs `windowsHide: true`, otherwise Claude Desktop opens a console window for it. C# for `Add-Type` is C# 5 (no `?.`, no `$"..."`).
+- The activity border helper (`scripts/activity_overlay.ps1`) is passed to `powershell -Command` as text, not run with `-File`: an execution policy set by group policy blocks script files regardless of `-ExecutionPolicy Bypass`, but not commands. The script therefore has to stay well below the Windows command-line limit of 32,767 characters.
+- Its strips are layered windows with `WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST`, no title, shown with `SetWindowPos(SWP_NOACTIVATE | SWP_SHOWWINDOW)`. Measured on Windows 11 (3 monitors): the foreground window and the `[*]` in `desktop_windows` stay unchanged, the strips do not appear in `desktop_windows`, `WindowFromPoint` and a real click at x=5 reach the window underneath.
+- `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` keeps the border out of the GDI screenshots (`CopyFromScreen`): edge pixels are identical with and without the border; without the affinity call they turn blue.
+- A 1-second timer puts the strips back on top of windows that became topmost later (e.g. the taskbar after a click); measured with a topmost test window.
+- Measured with a variant without the affinity call, so the border shows in pixels: it is drawn above a borderless fullscreen window in the foreground, also a topmost one, and the fullscreen window stays in the foreground. The strips belong to no virtual desktop, so they stay visible after Win+Ctrl+Right (never cloaked). Exclusive DirectX fullscreen is not measured.
+- Open: `desktop_key` with `ctrl+win+right` does not switch virtual desktops. Windows treats it like Win+Right (snaps the foreground window and opens Snap Assist). Either Ctrl gets lost or the arrow lacks the extended-key flag a physical arrow key carries (robotjs); not yet measured which. The Windows counterpart of the macOS arrow-key issue (see macOS notes).
 
 ### macOS notes
 
@@ -44,7 +54,7 @@ CoDriver MCP Server (macOS / Windows / Linux X11)
 - Window geometry comes from `xwininfo`/`xprop`, never from `wmctrl -G` or `xdotool getwindowgeometry`: both add the frame offset twice.
 - Text is typed with `xdotool type` (stdin), not robotjs: robotjs assumes a US layout on X11 (`@` becomes `q` on a German keyboard).
 - robotjs scrolls horizontally with the opposite sign on X11; `InputController.scroll` compensates.
-- `scripts/atspi_tree.py`, `scripts/activity_overlay.py` and (macOS) `scripts/activity_overlay.swift` and `scripts/mac_helper.swift` are shipped in the npm package (`files`) and resolved relative to `src/modules` / `dist/modules`.
+- `scripts/atspi_tree.py`, `scripts/activity_overlay.py`, (macOS) `scripts/activity_overlay.swift` and `scripts/mac_helper.swift`, and (Windows) `scripts/activity_overlay.ps1` are shipped in the npm package (`files`) and resolved relative to `src/modules` / `dist/modules`.
 - The activity border (`activity-indicator.ts`) is created in `index.ts` and passed to `createServer`; tests call `createServer()` without it, so no overlay appears during test runs. It consists of override-redirect windows, so it never shows up in `wmctrl` listings or as the active window.
 
 ### Tech Stack
@@ -78,7 +88,7 @@ src/
     linux.ts                  # Shared helpers for the Linux implementations (X11 check, tool runner)
     macos.ts                  # Shared helpers for the macOS Swift calls (toolchain check, cache prewarm)
     ocr-engine.ts             # Tesseract wrapper (Phase 4)
-    activity-indicator.ts     # Blue screen border while tools run (starts scripts/activity_overlay.swift / .py)
+    activity-indicator.ts     # Blue screen border while tools run (starts scripts/activity_overlay.swift / .py / .ps1)
   transport/                  # MCP transport layers
     websocket.ts              # Remote WebSocket transport (Phase 3)
   types/
@@ -88,6 +98,7 @@ scripts/
   atspi_tree.py               # Linux: dumps the AT-SPI accessibility tree as JSON (pyatspi)
   activity_overlay.py         # Linux: draws the activity border (GTK 3), controlled over stdin
   activity_overlay.swift      # macOS: draws the activity border (AppKit), same stdin protocol
+  activity_overlay.ps1        # Windows: draws the activity border (Win32 via Add-Type C#), same stdin protocol
   mac_helper.swift            # macOS: mouse/key events (long-running) and window list, app activation (one-shot)
 tests/                        # Test files (vitest)
   helpers/linux.ts            # Fake Linux session + shell commands routed by name

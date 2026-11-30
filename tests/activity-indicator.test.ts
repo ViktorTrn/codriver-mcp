@@ -7,16 +7,25 @@ vi.mock('node:child_process', () => ({
   execFileSync: vi.fn(),
 }));
 
+// Reads the real helper scripts unless a test says otherwise
+vi.mock('node:fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs')>();
+  return { ...actual, readFileSync: vi.fn(actual.readFileSync) };
+});
+
 import { spawn, execFileSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import {
   ActivityIndicator,
   createActivityIndicator,
   DEFAULT_IDLE_MS,
 } from '../src/modules/activity-indicator.js';
+import { PS_FLAGS } from '../src/modules/powershell.js';
 import { stubLinux } from './helpers/linux.js';
 
 const mockSpawn = vi.mocked(spawn);
 const mockExecFileSync = vi.mocked(execFileSync);
+const mockReadFileSync = vi.mocked(readFileSync);
 
 /** Stand-in for the overlay helper process */
 class FakeHelper extends EventEmitter {
@@ -306,14 +315,72 @@ describe('ActivityIndicator', () => {
     expect(mockSpawn).not.toHaveBeenCalled();
   });
 
-  it('should do nothing on Windows', () => {
-    vi.stubGlobal('process', { ...process, platform: 'win32' });
-    const indicator = new ActivityIndicator();
+  describe('Windows', () => {
+    beforeEach(() => {
+      vi.stubGlobal('process', { ...process, platform: 'win32' });
+    });
 
-    indicator.begin();
-    indicator.end();
+    it('should start the overlay helper in a hidden PowerShell and show the border on the first tool call', () => {
+      const helpers = fakeHelpers();
 
-    expect(mockSpawn).not.toHaveBeenCalled();
+      new ActivityIndicator().begin();
+
+      expect(mockSpawn).toHaveBeenCalledTimes(1);
+      const [cmd, , options] = mockSpawn.mock.calls[0]!;
+      expect(cmd).toBe('powershell');
+      // Without it, Claude Desktop opens a console window for the helper
+      expect((options as { windowsHide?: boolean }).windowsHide).toBe(true);
+      expect(helpers[0]!.commands).toEqual(['show']);
+    });
+
+    it('should pass the helper script as a command, which no execution policy blocks', () => {
+      fakeHelpers();
+
+      new ActivityIndicator().begin();
+
+      const args = mockSpawn.mock.calls[0]![1] as string[];
+      expect(args.slice(0, -1)).toEqual(PS_FLAGS);
+      expect(args).not.toContain('-File');
+      expect(args[args.length - 1]).toContain('[CoDriverOverlay]::Run()');
+    });
+
+    it('should hide the border after the idle time', () => {
+      const helpers = fakeHelpers();
+      const indicator = new ActivityIndicator(5000);
+
+      indicator.begin();
+      indicator.end();
+      vi.advanceTimersByTime(5000);
+
+      expect(helpers[0]!.commands).toEqual(['show', 'hide']);
+    });
+
+    it('should give up quietly when the helper fails, and say why once', () => {
+      const helpers = fakeHelpers();
+      const indicator = new ActivityIndicator();
+
+      indicator.begin();
+      helpers[0]!.emit('exit', 1, null);
+      indicator.begin();
+
+      expect(mockSpawn).toHaveBeenCalledTimes(1);
+      expect(console.error).toHaveBeenCalledTimes(1);
+      expect(vi.mocked(console.error).mock.calls[0]![0]).toContain('PowerShell');
+    });
+
+    it('should keep tool calls working when the helper script cannot be read', () => {
+      mockReadFileSync.mockImplementationOnce(() => {
+        throw Object.assign(new Error('ENOENT: no such file or directory'), { code: 'ENOENT' });
+      });
+      const indicator = new ActivityIndicator();
+
+      expect(() => indicator.begin()).not.toThrow();
+      indicator.begin();
+
+      expect(mockSpawn).not.toHaveBeenCalled();
+      expect(console.error).toHaveBeenCalledTimes(1);
+      expect(vi.mocked(console.error).mock.calls[0]![0]).toContain('ENOENT');
+    });
   });
 
   describe('createActivityIndicator', () => {

@@ -6,16 +6,18 @@
  * A helper process draws the border; this module tells it over stdin when to show and hide:
  *   macOS:       AppKit, scripts/activity_overlay.swift (run by the Swift interpreter)
  *   Linux (X11): GTK 3, scripts/activity_overlay.py
- * Windows: no indicator yet.
+ *   Windows:     Win32 layered windows, scripts/activity_overlay.ps1 (C# compiled by Add-Type)
  *
  * The indicator is a courtesy, never a requirement: whatever goes wrong here, tools keep working.
  */
 
 import { spawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { assertX11 } from './linux.js';
 import { hasSwiftToolchain } from './macos.js';
+import { PS_FLAGS } from './powershell.js';
 
 const scriptPath = (name: string): string =>
   fileURLToPath(new URL(`../../scripts/${name}`, import.meta.url));
@@ -59,6 +61,14 @@ function helperLaunch(): HelperLaunch | null {
         // Keep the helper out of the accessibility tree that desktop_read_ui reads
         env: { ...process.env, NO_AT_BRIDGE: '1' },
         requirement: 'It needs python3 with GTK 3 (sudo apt install python3-gi gir1.2-gtk-3.0).',
+      };
+    case 'win32':
+      return {
+        command: 'powershell',
+        // The script goes in as a command, not as a file: an execution policy set by group
+        // policy blocks script files, whatever -ExecutionPolicy says
+        args: [...PS_FLAGS, readFileSync(scriptPath('activity_overlay.ps1'), 'utf8')],
+        requirement: 'It needs Windows PowerShell 5.1 (powershell.exe), part of Windows 10 and 11.',
       };
     default:
       return null;
@@ -125,7 +135,14 @@ export class ActivityIndicator {
   private helper(): ChildProcess | null {
     if (this.child) return this.child;
     if (this.unavailable) return null;
-    const launch = helperLaunch();
+    let launch: HelperLaunch | null;
+    try {
+      launch = helperLaunch();
+    } catch (error) {
+      // The helper script is missing or unreadable: the installation is broken
+      this.giveUp(`its script could not be read (${errorText(error)})`, 'Reinstall codriver-mcp.');
+      return null;
+    }
     if (!launch) {
       this.unavailable = true;
       return null;
@@ -139,6 +156,8 @@ export class ActivityIndicator {
     try {
       child = spawn(launch.command, launch.args, {
         stdio: ['pipe', 'ignore', 'ignore'],
+        // No console window for a helper started from Claude Desktop; no effect elsewhere
+        windowsHide: true,
         ...(launch.env ? { env: launch.env } : {}),
       });
     } catch (error) {
