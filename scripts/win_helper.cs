@@ -21,6 +21,7 @@ using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading;
 using System.Windows.Automation;
 
 public static class CoDriverWinHelper {
@@ -44,6 +45,14 @@ public static class CoDriverWinHelper {
     static extern bool SetForegroundWindow(IntPtr hWnd);
     [DllImport("user32.dll")]
     static extern bool ShowWindow(IntPtr hWnd, int cmdShow);
+    [DllImport("user32.dll")]
+    static extern bool IsIconic(IntPtr hWnd);
+    [DllImport("user32.dll")]
+    static extern bool BringWindowToTop(IntPtr hWnd);
+    [DllImport("user32.dll")]
+    static extern bool AttachThreadInput(uint attach, uint attachTo, bool doAttach);
+    [DllImport("kernel32.dll")]
+    static extern uint GetCurrentThreadId();
     [DllImport("user32.dll")]
     static extern bool EnumDisplayMonitors(IntPtr hdc, IntPtr clip, MonitorEnumProc proc, IntPtr data);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
@@ -188,7 +197,9 @@ public static class CoDriverWinHelper {
         return "{\"id\":" + ((int)foreground).ToString(CultureInfo.InvariantCulture) + ",\"title\":" + Json(title) + "}";
     }
 
-    /// Like the former Get-Process | Where-Object MainWindowTitle -like: first process by name
+    /// The main window of the first process by name whose title contains the text, like the
+    /// former Get-Process | Where-Object MainWindowTitle -like. Answers "focused", "not found",
+    /// or "refused" and the window that stays active (JSON, as from ActiveWindow)
     static string Focus(string title) {
         Process[] processes = Process.GetProcesses();
         Array.Sort(processes, (a, b) => {
@@ -208,9 +219,39 @@ public static class CoDriverWinHelper {
             process.Dispose();
         }
         if (target == IntPtr.Zero) return "not found";
-        ShowWindow(target, SW_RESTORE);
-        SetForegroundWindow(target);
-        return "focused";
+        // A minimized window comes back; a maximized one stays maximized
+        if (IsIconic(target)) ShowWindow(target, SW_RESTORE);
+        return BringToFront(target) ? "focused" : "refused " + ActiveWindow();
+    }
+
+    /// SetForegroundWindow, checked. Windows refuses it while the user works in another app
+    /// (foreground lock); attached to the input of the foreground window's thread it is allowed.
+    static bool BringToFront(IntPtr target) {
+        if (SetForegroundWindow(target) && WaitForForeground(target)) return true;
+
+        uint pid;
+        uint foregroundThread = GetWindowThreadProcessId(GetForegroundWindow(), out pid);
+        uint ownThread = GetCurrentThreadId();
+        // Fails for windows of elevated processes, among others; then the answer says so
+        if (foregroundThread != 0 && foregroundThread != ownThread && AttachThreadInput(ownThread, foregroundThread, true)) {
+            try {
+                BringWindowToTop(target);
+                SetForegroundWindow(target);
+            } finally {
+                AttachThreadInput(ownThread, foregroundThread, false);
+            }
+        }
+        return WaitForForeground(target);
+    }
+
+    /// The switch completes asynchronously, Chrome took over 0.1 s (measured); in between there
+    /// may be no foreground window at all
+    static bool WaitForForeground(IntPtr target) {
+        for (int waited = 0; ; waited += 10) {
+            if (GetForegroundWindow() == target) return true;
+            if (waited >= 500) return false;
+            Thread.Sleep(10);
+        }
     }
 
     // --- Monitors and capture ---

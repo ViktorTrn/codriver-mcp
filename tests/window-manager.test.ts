@@ -237,6 +237,22 @@ describe('WindowManager', () => {
         await expect(wm.focusWindow('NonExistent')).rejects.toThrow('Window with title containing "NonExistent" not found');
       });
 
+      it('should say so when Windows keeps another window in front, instead of reporting success', async () => {
+        mockRequest.mockResolvedValue('refused {"id":7,"title":"YouTube - Google Chrome"}');
+
+        await expect(wm.focusWindow('Total Commander')).rejects.toThrow(
+          'Windows did not bring the window "Total Commander" to the front; "YouTube - Google Chrome" stays active.',
+        );
+      });
+
+      it('should say so when no window is in front either', async () => {
+        mockRequest.mockResolvedValue('refused null');
+
+        await expect(wm.focusWindow('Total Commander')).rejects.toThrow(
+          'Windows did not bring the window "Total Commander" to the front.',
+        );
+      });
+
       it('should report a helper failure', async () => {
         mockRequest.mockRejectedValue(new Error('CoDriver: the Windows helper did not answer "focus".'));
 

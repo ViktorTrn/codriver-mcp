@@ -227,6 +227,14 @@ export class WindowManager {
     if (answer === 'not found') {
       throw new Error(`Window with title containing "${title}" not found`);
     }
+    // Windows may keep the foreground for the window the user works in ("refused <active window>")
+    if (answer.startsWith('refused')) {
+      const front = JSON.parse(answer.slice('refused'.length).trim() || 'null') as ActiveWindow | null;
+      throw new Error(
+        `Windows did not bring the window "${title}" to the front` +
+        (front ? `; "${front.title}" stays active.` : '.'),
+      );
+    }
   }
 
   // --- Linux (X11) Implementation ---
