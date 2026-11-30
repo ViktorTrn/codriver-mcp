@@ -13,14 +13,18 @@ vi.mock('node:fs', () => ({
   readFileSync: vi.fn(() => Buffer.from('// mac_helper.swift')),
   renameSync: vi.fn(),
   unlinkSync: vi.fn(),
+  readdirSync: vi.fn(() => []),
+  statSync: vi.fn(),
+  utimesSync: vi.fn(),
 }));
 
 vi.mock('../src/modules/macos.js', () => ({
   hasSwiftToolchain: vi.fn(() => true),
 }));
 
+import { createHash } from 'node:crypto';
 import { execFile, spawn } from 'node:child_process';
-import { existsSync, renameSync, unlinkSync } from 'node:fs';
+import { existsSync, readdirSync, renameSync, statSync, unlinkSync, utimesSync } from 'node:fs';
 import { hasSwiftToolchain } from '../src/modules/macos.js';
 import { MacHelper } from '../src/modules/mac-helper.js';
 
@@ -29,7 +33,26 @@ const mockSpawn = vi.mocked(spawn);
 const mockExists = vi.mocked(existsSync);
 const mockRename = vi.mocked(renameSync);
 const mockUnlink = vi.mocked(unlinkSync);
+const mockReaddir = vi.mocked(readdirSync);
+const mockStat = vi.mocked(statSync);
+const mockUtimes = vi.mocked(utimesSync);
 const mockToolchain = vi.mocked(hasSwiftToolchain);
+
+/** File name of the current helper: the cache key is the script's hash and the architecture */
+const currentName = `mac-helper-${createHash('sha256').update('// mac_helper.swift').digest('hex').slice(0, 16)}-${process.arch}`;
+const HOUR = 60 * 60 * 1000;
+
+/** The cache directory holds these files, last modified (or used) that long ago */
+function cacheFiles(ageByName: Record<string, number>) {
+  mockReaddir.mockReturnValue(Object.keys(ageByName) as never);
+  mockStat.mockImplementation(((path: string) => {
+    const name = Object.keys(ageByName).find((candidate) => path.endsWith(`/${candidate}`));
+    if (name === undefined) throw Object.assign(new Error(`ENOENT: ${path}`), { code: 'ENOENT' });
+    return { mtimeMs: Date.now() - ageByName[name]! };
+  }) as never);
+}
+
+const unlinkedNames = () => mockUnlink.mock.calls.map((call) => String(call[0]).split('/').pop());
 
 /** Stand-in for the long-running helper: records the commands it gets and answers on demand */
 class FakeHelper extends EventEmitter {
@@ -86,6 +109,7 @@ describe('MacHelper', () => {
     vi.stubGlobal('process', { ...process, platform: 'darwin' });
     mockExists.mockReturnValue(false);
     mockToolchain.mockReturnValue(true);
+    mockReaddir.mockReturnValue([] as never);
     execResults();
   });
 
@@ -184,6 +208,71 @@ describe('MacHelper', () => {
 
         expect(mockExecFile).not.toHaveBeenCalled();
       });
+    });
+  });
+
+  describe('cleaning up the cache', () => {
+    it('should remove helpers unused for a day, but keep the current one and recently used ones', async () => {
+      mockExists.mockReturnValue(true);
+      cacheFiles({
+        [currentName]: 30 * 24 * HOUR, // built long ago, still the current version
+        'mac-helper-aaaaaaaaaaaaaaaa-arm64': 25 * HOUR, // an earlier version, unused
+        'mac-helper-bbbbbbbbbbbbbbbb-arm64': 2 * HOUR, // another version, used by a server today
+        'mac-helper-cccccccccccccccc-arm64.4711.tmp': 25 * HOUR, // left by an interrupted compile
+        'mac-helper-dddddddddddddddd-x86_64.4712.tmp': 1 * HOUR, // a compile that may still run
+        'notes.txt': 99 * 24 * HOUR, // not ours
+      });
+
+      await new MacHelper().query(['windows']);
+
+      expect(unlinkedNames().sort()).toEqual(['mac-helper-aaaaaaaaaaaaaaaa-arm64', 'mac-helper-cccccccccccccccc-arm64.4711.tmp']);
+    });
+
+    it('should mark the current helper as used, so other CoDriver versions leave it alone', async () => {
+      mockExists.mockReturnValue(true);
+
+      await new MacHelper().query(['windows']);
+
+      expect(mockUtimes).toHaveBeenCalledWith(expect.stringMatching(new RegExp(`/${currentName}$`)), expect.any(Date), expect.any(Date));
+    });
+
+    it('should clean up after building a new helper as well', async () => {
+      cacheFiles({ 'mac-helper-aaaaaaaaaaaaaaaa-arm64': 48 * HOUR });
+
+      await new MacHelper().query(['windows']);
+
+      expect(swiftcCalls()).toHaveLength(1);
+      expect(unlinkedNames()).toEqual(['mac-helper-aaaaaaaaaaaaaaaa-arm64']);
+    });
+
+    it('should clean up at server start', async () => {
+      mockExists.mockReturnValue(true);
+      cacheFiles({ 'mac-helper-aaaaaaaaaaaaaaaa-arm64': 48 * HOUR });
+
+      new MacHelper().prepare();
+
+      await vi.waitFor(() => expect(unlinkedNames()).toEqual(['mac-helper-aaaaaaaaaaaaaaaa-arm64']));
+    });
+
+    it('should never let cleaning up fail the call', async () => {
+      mockExists.mockReturnValue(true);
+      mockUtimes.mockImplementationOnce(() => {
+        throw new Error('EPERM');
+      });
+      cacheFiles({ 'mac-helper-aaaaaaaaaaaaaaaa-arm64': 48 * HOUR, 'mac-helper-bbbbbbbbbbbbbbbb-arm64': 48 * HOUR });
+      mockUnlink.mockImplementationOnce(() => {
+        throw Object.assign(new Error('EACCES'), { code: 'EACCES' });
+      });
+      execResults({ query: { stdout: '[]' } });
+
+      await expect(new MacHelper().query(['windows'])).resolves.toBe('[]');
+      // The first file could not be removed; the second one still is
+      expect(mockUnlink).toHaveBeenCalledTimes(2);
+
+      mockReaddir.mockImplementationOnce(() => {
+        throw new Error('EACCES');
+      });
+      await expect(new MacHelper().query(['windows'])).resolves.toBe('[]');
     });
   });
 

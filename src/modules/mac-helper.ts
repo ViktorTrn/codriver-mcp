@@ -15,7 +15,7 @@
 import { execFile, spawn } from 'node:child_process';
 import type { ChildProcessByStdio } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, utimesSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -36,6 +36,16 @@ const ANSWER_TIMEOUT_MS = 5_000;
 
 /** How long a one-shot query may run */
 const QUERY_TIMEOUT_MS = 10_000;
+
+/**
+ * Helpers of other script versions, and leftovers of interrupted compiles, are removed once
+ * unused for this long. Not at once: two CoDriver versions may run side by side (an npm install
+ * and a checkout), and each would otherwise delete the other's helper and rebuild its own.
+ */
+const UNUSED_FOR_MS = 24 * 60 * 60 * 1000;
+
+/** Files this module writes into the cache directory: helpers and their partial compiles */
+const HELPER_FILE = /^mac-helper-[0-9a-f]{16}-\w+(?:\.\d+\.tmp)?$/;
 
 type Helper = ChildProcessByStdio<Writable, Readable, null>;
 
@@ -108,7 +118,11 @@ export class MacHelper {
     const hash = createHash('sha256').update(readFileSync(SCRIPT)).digest('hex').slice(0, 16);
     const dir = join(homedir(), 'Library', 'Caches', 'codriver-mcp');
     const binary = join(dir, `mac-helper-${hash}-${process.arch}`);
-    if (existsSync(binary)) return binary;
+    if (existsSync(binary)) {
+      markUsed(binary);
+      removeUnused(dir, binary);
+      return binary;
+    }
 
     // Without the Command Line Tools, swiftc would open an install dialog that takes the focus
     if (!hasSwiftToolchain()) {
@@ -134,6 +148,7 @@ export class MacHelper {
       throw new Error(`CoDriver could not build its macOS helper: ${message}`);
     }
     renameSync(partial, binary);
+    removeUnused(dir, binary);
     return binary;
   }
 
@@ -195,6 +210,36 @@ export class MacHelper {
     if (pending) {
       clearTimeout(pending.timer);
       pending.reject(error);
+    }
+  }
+}
+
+/** Record that a server uses this helper; its modification time tells other versions it is in use */
+function markUsed(binary: string): void {
+  try {
+    const now = new Date();
+    utimesSync(binary, now, now);
+  } catch {
+    // Only a hint for the cleanup of other versions
+  }
+}
+
+/** Remove helpers and partial compiles in the cache that have not been used for a day */
+function removeUnused(dir: string, current: string): void {
+  let names: string[];
+  try {
+    names = readdirSync(dir);
+  } catch {
+    return;
+  }
+  const now = Date.now();
+  for (const name of names) {
+    const path = join(dir, name);
+    if (path === current || !HELPER_FILE.test(name)) continue;
+    try {
+      if (now - statSync(path).mtimeMs > UNUSED_FOR_MS) unlinkSync(path);
+    } catch {
+      // Gone meanwhile, or not ours to remove: the cleanup must never fail a call
     }
   }
 }
