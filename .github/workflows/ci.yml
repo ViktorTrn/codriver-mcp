@@ -33,3 +33,9 @@ jobs:
       - name: Check Python helper syntax
         if: runner.os == 'Linux'
         run: python3 -m py_compile scripts/atspi_tree.py scripts/activity_overlay.py
+
+      # The Swift helper is only compiled by the interpreter when the server starts it, so an
+      # error would show up as a missing border, not as a failing test
+      - name: Check Swift helper
+        if: runner.os == 'macOS'
+        run: swiftc -typecheck scripts/activity_overlay.swift
