@@ -36,7 +36,7 @@ CoDriver is an MCP server that gives Claude control over any desktop application
 
 ### Prerequisites
 
-- **Node.js** 20+
+- **Node.js** 24+
 - **macOS**, **Windows 10/11** or **Linux with an X11 session** (developed on Linux Mint)
 - **Windows only**: Visual Studio Build Tools (for robotjs native compilation)
 - **Linux only**: the command line tools listed under [Linux Setup](#linux-setup-x11)
@@ -269,7 +269,7 @@ CoDriver MCP Server (Node.js/TypeScript)
 
 | Component | macOS | Windows | Linux (X11) |
 |-----------|-------|---------|-------------|
-| Runtime | Node.js 20 LTS, TypeScript 5.7+ strict | same | same |
+| Runtime | Node.js 24 LTS, TypeScript 5.7+ strict | same | same |
 | MCP SDK | @modelcontextprotocol/sdk v1.26 | same | same |
 | Screenshots | screenshot-desktop + sharp | PowerShell + GDI (no helper exe, antivirus-safe) + sharp | screenshot-desktop (ImageMagick `import`, xrandr) + sharp |
 | Mouse Input | Swift/CGEvent | @jitsi/robotjs | @jitsi/robotjs (XTest) |
