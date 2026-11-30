@@ -1,15 +1,15 @@
 /**
  * InputController Module
- * Mouse: CGEvent on macOS through the Swift event helper (mac-events.ts; robotjs moveMouse is
+ * Mouse: CGEvent on macOS through the Swift helper (mac-helper.ts; robotjs moveMouse is
  *        broken on Sequoia), robotjs on Windows and Linux (X11, via the XTest extension)
  * Keyboard: robotjs (cross-platform); text on Linux is typed with xdotool, because robotjs
- *        assumes a US keyboard layout there; arrow keys on macOS go through the Swift event
+ *        assumes a US keyboard layout there; arrow keys on macOS go through the Swift
  *        helper, because robotjs leaves out the device flags that system shortcuts check
  */
 
 import robot from '@jitsi/robotjs';
 import { assertX11, runToolWithInput } from './linux.js';
-import { macEvents } from './mac-events.js';
+import { macHelper } from './mac-helper.js';
 import type { ClickOptions, TypeOptions, KeyOptions, ScrollOptions, DragOptions } from '../types/index.js';
 
 // Map user-friendly key names to robotjs key names
@@ -291,24 +291,24 @@ export class InputController {
     }
   }
 
-  // --- macOS: commands for the Swift event helper (scripts/cgevents.swift) ---
+  // --- macOS: commands for the long-running Swift helper (scripts/mac_helper.swift) ---
   // The second argument of send() is how long the helper pauses between the events.
 
   /** Press a key with explicit device flags, like a physical key; all repeats in one command */
   private async keyMacOS(keyCode: number, keyFlags: number, modifiers: string[], repeat: number): Promise<void> {
     const flags = modifiers.reduce((all, modifier) => all | (MAC_MODIFIER_FLAGS[modifier] ?? 0), keyFlags);
     // Per press: 10 ms after key down and after key up, 50 ms before the next press (as robotjs)
-    await macEvents.send(`key ${keyCode} ${flags} ${repeat}`, repeat * 70);
+    await macHelper.send(`key ${keyCode} ${flags} ${repeat}`, repeat * 70);
   }
 
   private async clickMacOS(x: number, y: number, button: string, doubleClick: boolean): Promise<void> {
     // 10 ms for the cursor to settle, 50 ms before the second click of a double click
-    await macEvents.send(`click ${x} ${y} ${button} ${doubleClick ? 2 : 1}`, doubleClick ? 60 : 10);
+    await macHelper.send(`click ${x} ${y} ${button} ${doubleClick ? 2 : 1}`, doubleClick ? 60 : 10);
   }
 
   private async dragMacOS(sx: number, sy: number, ex: number, ey: number): Promise<void> {
     // 50 ms after moving there, 50 ms after pressing, 20 steps of 10 ms
-    await macEvents.send(`drag ${sx} ${sy} ${ex} ${ey}`, 300);
+    await macHelper.send(`drag ${sx} ${sy} ${ex} ${ey}`, 300);
   }
 
   private async scrollMacOS(x: number, y: number, direction: string, amount: number): Promise<void> {
@@ -320,7 +320,8 @@ export class InputController {
       case 'left': dx = -amount; break;
       case 'right': dx = amount; break;
     }
-    await macEvents.send(`scroll ${x} ${y} ${dy} ${dx}`, 10);
+    // Whole lines: the schema allows fractions, which the earlier Int32() conversion truncated
+    await macHelper.send(`scroll ${x} ${y} ${Math.trunc(dy)} ${Math.trunc(dx)}`, 10);
   }
 }
 

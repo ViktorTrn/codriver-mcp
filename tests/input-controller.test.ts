@@ -30,20 +30,20 @@ vi.mock('node:child_process', () => ({
   spawn: vi.fn(),
 }));
 
-// macOS mouse and arrow keys go to the long-running Swift helper; its own tests are in mac-events.test.ts
-vi.mock('../src/modules/mac-events.js', () => ({
-  macEvents: { send: vi.fn(async () => {}) },
+// macOS mouse and arrow keys go to the long-running Swift helper; its own tests are in mac-helper.test.ts
+vi.mock('../src/modules/mac-helper.js', () => ({
+  macHelper: { send: vi.fn(async () => {}) },
 }));
 
 import robot from '@jitsi/robotjs';
 import { execFile, spawn } from 'node:child_process';
 import { InputController } from '../src/modules/input-controller.js';
-import { macEvents } from '../src/modules/mac-events.js';
+import { macHelper } from '../src/modules/mac-helper.js';
 import { stubLinux } from './helpers/linux.js';
 
 const mockExecFile = vi.mocked(execFile);
 const mockSpawn = vi.mocked(spawn);
-const mockSend = vi.mocked(macEvents.send);
+const mockSend = vi.mocked(macHelper.send);
 
 /** Fake process started via spawn: records its stdin and ends with the given outcome */
 function mockSpawnOutcome(outcome: { code?: number; stderr?: string; error?: Error } = {}) {
@@ -304,6 +304,15 @@ describe('InputController', () => {
       await controller.scroll({ coordinate: [0, 0], direction: 'right', amount: 4 });
 
       expect(mockSend).toHaveBeenCalledWith('scroll 0 0 0 4', expect.any(Number));
+    });
+
+    it('should scroll whole lines for a fractional amount, as the Int32 conversion did before', async () => {
+      // The tool schema allows any number from 1 to 20
+      await controller.scroll({ coordinate: [0, 0], direction: 'down', amount: 2.5 });
+      await controller.scroll({ coordinate: [0, 0], direction: 'right', amount: 1.9 });
+
+      expect(mockSend).toHaveBeenNthCalledWith(1, 'scroll 0 0 -2 0', expect.any(Number));
+      expect(mockSend).toHaveBeenNthCalledWith(2, 'scroll 0 0 0 1', expect.any(Number));
     });
   });
 

@@ -37,9 +37,12 @@ jobs:
         run: python3 -m py_compile scripts/atspi_tree.py scripts/activity_overlay.py
 
       # The Swift helpers are only compiled when the server first needs them, so an error would
-      # show up as a missing border or failing clicks, not as a failing test
+      # show up as a missing border, failing clicks or no windows, not as a failing test.
+      # The input/window helper is built as the server builds it and driven once.
       - name: Check Swift helpers
         if: runner.os == 'macOS' && matrix.node == 24
         run: |
           swiftc -typecheck scripts/activity_overlay.swift
-          swiftc -typecheck scripts/cgevents.swift
+          swiftc -swift-version 5 -O -o "$RUNNER_TEMP/mac_helper" scripts/mac_helper.swift
+          test "$(printf 'bogus\n' | "$RUNNER_TEMP/mac_helper")" = "error unknown command bogus"
+          "$RUNNER_TEMP/mac_helper" windows | node -e "JSON.parse(require('fs').readFileSync(0, 'utf8'))"

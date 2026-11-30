@@ -1,7 +1,7 @@
 /**
  * WindowManager Module
  * Handles window enumeration, focus, and management.
- * macOS: CoreGraphics (listing) + AppleScript (focus).
+ * macOS: CoreGraphics via the Swift helper (listing, fallback focus) + AppleScript (focus).
  * Windows: PowerShell + inline C# (Win32 P/Invoke).
  * Linux (X11): wmctrl (listing, focus) + xdotool (active window) + xwininfo/xprop (geometry).
  */
@@ -11,6 +11,7 @@ import { readFile } from 'node:fs/promises';
 import { promisify } from 'node:util';
 import { PS_FLAGS, PS_UTF8_OUTPUT, escapePowerShell } from './powershell.js';
 import { assertX11, exitCode, listX11Windows, runTool, windowIdArg } from './linux.js';
+import { macHelper } from './mac-helper.js';
 import type { ActiveWindow, WindowInfo } from '../types/index.js';
 
 const execFileAsync = promisify(execFile);
@@ -89,64 +90,9 @@ export class WindowManager {
   // --- macOS Implementation ---
 
   private async listWindowsMacOS(): Promise<WindowInfo[]> {
-    const swiftCode = `
-import CoreGraphics
-import Foundation
-import AppKit
-
-let options: CGWindowListOption = [.optionOnScreenOnly]
-guard let windowList = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else {
-    print("[]")
-    exit(0)
-}
-
-struct WindowEntry: Codable {
-    let processName: String
-    let title: String
-    let x: Int
-    let y: Int
-    let width: Int
-    let height: Int
-    let isFocused: Bool
-    let windowId: Int
-}
-
-var results: [WindowEntry] = []
-let frontApp = NSWorkspace.shared.frontmostApplication?.localizedName ?? ""
-
-for w in windowList {
-    let owner = w["kCGWindowOwnerName"] as? String ?? ""
-    let name = w["kCGWindowName"] as? String ?? ""
-    let layer = w["kCGWindowLayer"] as? Int ?? -1
-    let windowId = w["kCGWindowNumber"] as? Int ?? 0
-    let bounds = w["kCGWindowBounds"] as? [String: Any] ?? [:]
-
-    // Only include normal windows (layer 0) with a title
-    if layer == 0 && !name.isEmpty {
-        let entry = WindowEntry(
-            processName: owner,
-            title: name,
-            x: bounds["X"] as? Int ?? 0,
-            y: bounds["Y"] as? Int ?? 0,
-            width: Int(bounds["Width"] as? Double ?? 0),
-            height: Int(bounds["Height"] as? Double ?? 0),
-            isFocused: owner == frontApp,
-            windowId: windowId
-        )
-        results.append(entry)
-    }
-}
-
-let encoder = JSONEncoder()
-if let data = try? encoder.encode(results), let json = String(data: data, encoding: .utf8) {
-    print(json)
-}
-`;
-
     try {
-      const { stdout } = await execFileAsync('swift', ['-e', swiftCode], {
-        timeout: 30000,
-      });
+      // A fresh run per call: a long-running process would see a stale frontmost app
+      const stdout = await macHelper.query(['windows']);
 
       const trimmed = stdout.trim();
       if (!trimmed || trimmed === '[]') return [];
@@ -226,22 +172,8 @@ if let data = try? encoder.encode(results), let json = String(data: data, encodi
   }
 
   private async focusByProcessName(title: string): Promise<void> {
-    const swiftCode = `
-import AppKit
-let apps = NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular }
-let searchTerm = "${title.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}".lowercased()
-for app in apps {
-    let name = app.localizedName?.lowercased() ?? ""
-    if name.contains(searchTerm) {
-        app.activate()
-        print("focused")
-        exit(0)
-    }
-}
-print("not found")
-`;
-
-    const { stdout } = await execFileAsync('swift', ['-e', swiftCode], { timeout: 10000 });
+    // The title goes in as an argument, never into source code
+    const stdout = await macHelper.query(['activate', title]);
     if (stdout.trim() === 'not found') {
       throw new Error(`No app matching "${title}" found. Accessibility permission may be needed for window-level focus.`);
     }

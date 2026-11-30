@@ -1,6 +1,7 @@
 /**
- * Shared helpers for the macOS implementations that run Swift: mouse and arrow keys
- * (input-controller.ts, swift -e) and the activity border (activity-indicator.ts).
+ * Shared helpers for the macOS implementations that run Swift: the compiled helper for input
+ * and windows (mac-helper.ts, swiftc) and the activity border (activity-indicator.ts, run by
+ * the Swift interpreter).
  */
 
 import { execFileSync, spawn } from 'node:child_process';
@@ -20,10 +21,11 @@ export function hasSwiftToolchain(): boolean {
 }
 
 /**
- * Fill Swift's module cache in the background at server start. With an empty cache (after a
- * Command Line Tools update, for instance) the first swift run takes about 24 s, beyond the 10 s
- * a click or key press waits; with a warm one about 0.2 s (both measured on macOS 27.2).
- * AppKit pulls in CoreGraphics, so this covers the activity border as well as mouse and keys.
+ * Fill Swift's module cache in the background at server start, for the activity border, which
+ * runs interpreted. With an empty cache (after a Command Line Tools update, for instance) the
+ * first swift run takes 24 to 36 s, with a warm one about 0.2 s (measured on macOS 27.2), so the
+ * border would appear late. Input and window listing use the compiled helper instead, which
+ * needs no compiler once it is in the cache.
  */
 export function prewarmSwift(): void {
   if (process.platform !== 'darwin' || !hasSwiftToolchain()) return;

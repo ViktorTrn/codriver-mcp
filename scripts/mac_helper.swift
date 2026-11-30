@@ -1,17 +1,26 @@
-// macOS: posts CoDriver's mouse and key events (CGEvent) as a long-running helper.
+// macOS: CoDriver's native helper. src/modules/mac-helper.ts compiles it once with swiftc and
+// keeps the binary in the user's cache; the swift -e snippets it replaces cost about 0.2 s per
+// call, because they were compiled on every call. It runs in one of two ways:
 //
-// One command per line on stdin, answered with one line on stdout once its events are posted:
-// "ok", or "error <reason>". Exits when stdin is closed, so it never outlives the server.
+// Without arguments, as a long-running helper for mouse and key events (CGEvent). One command
+// per line on stdin, answered with one line on stdout once its events are posted: "ok", or
+// "error <reason>". Exits when stdin is closed, so it never outlives the server.
 //
 //   click <x> <y> <left|right|middle> <clicks>    clicks: 1 or 2
 //   drag <fromX> <fromY> <toX> <toY>
 //   scroll <x> <y> <vertical> <horizontal>        in lines; up and right are positive
 //   key <keyCode> <flags> <repeat>                 CGEventFlags as a number
 //
-// src/modules/mac-events.ts compiles it once with swiftc and keeps the binary in the user's
-// cache. The swift -e snippets it replaces cost about 0.2 s per call, because they were
-// compiled on every call. The event sequences and pauses are the ones those snippets used.
+// With arguments, once per query, printing the result:
+//
+//   windows            the on-screen windows as JSON
+//   activate <name>    activates the first regular app whose name contains <name>: "focused" or "not found"
+//
+// Queries need a fresh process: AppKit refreshes the frontmost and running apps only on turns of
+// the main run loop, which the event loop, waiting on stdin, never makes (measured on 27.2).
+// The event sequences and pauses, the window list and the activation are those of the snippets.
 
+import AppKit
 import CoreGraphics
 import Foundation
 
@@ -116,6 +125,66 @@ func key(_ keyCode: CGKeyCode, flags: CGEventFlags, repeat count: Int) throws {
     }
 }
 
+struct WindowEntry: Codable {
+    let processName: String
+    let title: String
+    let x: Int
+    let y: Int
+    let width: Int
+    let height: Int
+    let isFocused: Bool
+    let windowId: Int
+}
+
+/// Normal windows (layer 0) with a title, as JSON
+func windowListJSON() -> String {
+    guard let windowList = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] else {
+        return "[]"
+    }
+    let frontApp = NSWorkspace.shared.frontmostApplication?.localizedName ?? ""
+    var results: [WindowEntry] = []
+    for window in windowList {
+        let owner = window["kCGWindowOwnerName"] as? String ?? ""
+        let name = window["kCGWindowName"] as? String ?? ""
+        let layer = window["kCGWindowLayer"] as? Int ?? -1
+        let windowId = window["kCGWindowNumber"] as? Int ?? 0
+        let bounds = window["kCGWindowBounds"] as? [String: Any] ?? [:]
+        if layer == 0 && !name.isEmpty {
+            results.append(WindowEntry(
+                processName: owner,
+                title: name,
+                x: bounds["X"] as? Int ?? 0,
+                y: bounds["Y"] as? Int ?? 0,
+                width: Int(bounds["Width"] as? Double ?? 0),
+                height: Int(bounds["Height"] as? Double ?? 0),
+                isFocused: owner == frontApp,
+                windowId: windowId
+            ))
+        }
+    }
+    guard let data = try? JSONEncoder().encode(results), let json = String(data: data, encoding: .utf8) else {
+        return "[]"
+    }
+    return json
+}
+
+/// Activates the first regular app whose name contains the search term, ignoring case
+func activate(_ searchTerm: String) -> String {
+    let term = searchTerm.lowercased()
+    for app in NSWorkspace.shared.runningApplications where app.activationPolicy == .regular {
+        if (app.localizedName?.lowercased() ?? "").contains(term) {
+            app.activate()
+            return "focused"
+        }
+    }
+    return "not found"
+}
+
+/// Answers are one line each; nothing in them may start a second one
+func oneLine(_ text: String) -> String {
+    text.components(separatedBy: CharacterSet(charactersIn: "\r\n\u{2028}\u{2029}")).joined(separator: " ")
+}
+
 func run(_ line: String) throws {
     let parts = line.split(separator: " ")
     switch parts.first {
@@ -140,13 +209,29 @@ func run(_ line: String) throws {
     }
 }
 
+// One-shot query
+let arguments = Array(CommandLine.arguments.dropFirst())
+if let query = arguments.first {
+    switch (query, arguments.count) {
+    case ("windows", 1):
+        print(windowListJSON())
+    case ("activate", 2):
+        print(activate(arguments[1]))
+    default:
+        FileHandle.standardError.write(Data("usage: mac_helper [windows | activate <name>]\n".utf8))
+        exit(2)
+    }
+    exit(0)
+}
+
+// Long-running event loop
 while let line = readLine() {
     do {
         try run(line)
         print("ok")
     } catch let error as CommandError {
-        print("error \(error.reason)")
+        print("error \(oneLine(error.reason))")
     } catch {
-        print("error \(error)")
+        print("error \(oneLine("\(error)"))")
     }
 }

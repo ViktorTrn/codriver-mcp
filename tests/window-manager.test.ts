@@ -10,14 +10,21 @@ vi.mock('node:fs/promises', () => ({
   readFile: vi.fn(),
 }));
 
+// macOS lists windows and activates apps through one-shot runs of the Swift helper
+vi.mock('../src/modules/mac-helper.js', () => ({
+  macHelper: { query: vi.fn() },
+}));
+
 import { execFile } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
 import { WindowManager, parseExtents, parseXwininfo } from '../src/modules/window-manager.js';
+import { macHelper } from '../src/modules/mac-helper.js';
 import { callsOf, exitError, mockCommands, stubLinux } from './helpers/linux.js';
 import type { Responder } from './helpers/linux.js';
 
 const mockExecFile = vi.mocked(execFile);
 const mockReadFile = vi.mocked(readFile);
+const mockQuery = vi.mocked(macHelper.query);
 
 function mockExecSuccess(stdout: string) {
   mockExecFile.mockImplementation((cmd, _args, _opts, callback) => {
@@ -65,8 +72,8 @@ describe('WindowManager', () => {
     });
 
     describe('listWindows', () => {
-      it('should parse Swift/CoreGraphics JSON output into WindowInfo array', async () => {
-        mockExecSuccess(JSON.stringify(sampleWindows));
+      it('should parse the helper\'s JSON window list into WindowInfo array', async () => {
+        mockQuery.mockResolvedValue(`${JSON.stringify(sampleWindows)}\n`);
 
         const windows = await wm.listWindows();
 
@@ -92,19 +99,22 @@ describe('WindowManager', () => {
           isFocused: false,
         });
 
-        expect(mockExecFile).toHaveBeenCalledWith(
-          'swift',
-          expect.any(Array),
-          expect.objectContaining({ timeout: 30000 }),
-          expect.any(Function)
-        );
+        expect(mockQuery).toHaveBeenCalledWith(['windows']);
+        // No Swift compiled per call any more
+        expect(mockExecFile).not.toHaveBeenCalled();
       });
 
       it('should return empty array for no windows', async () => {
-        mockExecSuccess('[]');
+        mockQuery.mockResolvedValue('[]\n');
 
         const windows = await wm.listWindows();
         expect(windows).toHaveLength(0);
+      });
+
+      it('should report a helper failure', async () => {
+        mockQuery.mockRejectedValue(new Error('CoDriver could not build its macOS helper: boom'));
+
+        await expect(wm.listWindows()).rejects.toThrow('Failed to list windows: CoDriver could not build');
       });
     });
 
@@ -124,6 +134,21 @@ describe('WindowManager', () => {
         mockExecSuccess('not found');
 
         await expect(wm.focusWindow('NonExistent')).rejects.toThrow('not found');
+      });
+
+      it('should activate the app by name when AppleScript is not allowed to look at windows', async () => {
+        mockExecError('osascript: execution error: not allowed assistive access (-25211)');
+        mockQuery.mockResolvedValue('focused\n');
+
+        await expect(wm.focusWindow('Safari')).resolves.toBeUndefined();
+        expect(mockQuery).toHaveBeenCalledWith(['activate', 'Safari']);
+      });
+
+      it('should say so when no app matches in that case either', async () => {
+        mockExecError('osascript: execution error: not allowed assistive access (-25211)');
+        mockQuery.mockResolvedValue('not found\n');
+
+        await expect(wm.focusWindow('Nowhere')).rejects.toThrow('No app matching "Nowhere" found');
       });
     });
   });

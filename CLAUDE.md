@@ -18,8 +18,8 @@ Claude Code (Mac/Windows/Linux)
 CoDriver MCP Server (macOS / Windows / Linux X11)
   |
   +-- ScreenCapture       - screenshot-desktop (macOS, Linux) | PowerShell+GDI (Windows), sharp
-  +-- InputController     - Swift event helper, CGEvent (macOS mouse + arrow keys) | robotjs (other keys; Windows, Linux) + xdotool type (Linux)
-  +-- WindowManager       - Swift/CoreGraphics (macOS) | PowerShell+Win32 (Windows) | wmctrl+xdotool+xwininfo/xprop (Linux)
+  +-- InputController     - Swift helper, CGEvent (macOS mouse + arrow keys) | robotjs (other keys; Windows, Linux) + xdotool type (Linux)
+  +-- WindowManager       - Swift helper, CoreGraphics + AppleScript (macOS) | PowerShell+Win32 (Windows) | wmctrl+xdotool+xwininfo/xprop (Linux)
   +-- AccessibilityReader - JXA/osascript (macOS) | PowerShell+UIA (Windows) | pyatspi helper script (Linux)
   +-- AppLauncher         - AppleScript (macOS) | PowerShell (Windows) | gtk-launch+pgrep+wmctrl (Linux)
   +-- OCR Engine          - tesseract.js (cross-platform)
@@ -30,10 +30,12 @@ CoDriver MCP Server (macOS / Windows / Linux X11)
 
 - The activity border helper (`scripts/activity_overlay.swift`) runs with activation policy `.prohibited`. Never `.accessory`: switching to it makes macOS activate the helper, so it takes the keyboard focus and becomes the frontmost app (measured on macOS 27.2), which breaks `desktop_type` and the `[*]` in `desktop_windows`.
 - Its windows have `sharingType = .none`, so `screencapture` leaves the border out of screenshots (measured: with `.readOnly` it shows up). Level `.screenSaver` (1000) keeps it out of `desktop_windows`, which lists layer 0 only.
-- Mouse input and arrow keys go to a long-running Swift helper (`scripts/cgevents.swift`, driven by `mac-events.ts`): one command per line on stdin (`click`, `drag`, `scroll`, `key`, numbers only), one answer per line (`ok` or `error <reason>`), exit on EOF. It is compiled once with `swiftc -O` into `~/Library/Caches/codriver-mcp/cgevents-<script hash>-<arch>` (temp file, then rename) and needs no toolchain once cached. Measured on macOS 27.2: about 3 ms per command plus the command's own pauses, where a `swift -e` snippet per call cost about 0.2 s. `macEvents.prepare()` compiles it in the background at server start; each command times out after its pauses plus 5 s, which ends the helper, and the next command starts a new one.
+- Native macOS work goes through one Swift helper, `scripts/mac_helper.swift`, driven by `mac-helper.ts`. It is compiled once with `swiftc -swift-version 5 -O` into `~/Library/Caches/codriver-mcp/mac-helper-<script hash>-<arch>` (temp file, then rename) and needs no toolchain once cached; `macHelper.prepare()` compiles it in the background at server start. Before it, every call ran a `swift -e` snippet at about 0.2 s, 24 to 36 s with an empty module cache.
+- Mouse input and arrow keys (`macHelper.send`) go to one long-running instance: one command per line on stdin (`click`, `drag`, `scroll`, `key`, numbers and a button name only), one answer per line (`ok` or `error <reason>`), exit on EOF. About 3 ms per command plus its own pauses (measured on 27.2). Commands run strictly one at a time, so a command's timeout (its pauses plus 5 s) starts when it is written; a timeout ends the helper, lines from a helper that was given up are ignored, and the next command starts a new one.
+- The window list and the app activation fallback (`macHelper.query`) run a fresh instance per call (`mac_helper windows`, `mac_helper activate <name>`, about 35 to 80 ms). Never move them into the long-running instance: AppKit refreshes `frontmostApplication` and `runningApplications` only on turns of the main run loop, so a process waiting on stdin keeps reporting the app that was frontmost when it started (measured). The JSON equals the old snippet's output, compared key by key on 27.2.
 - `desktop_key` sends arrow keys with the NumericPad and SecondaryFn flags a physical arrow key carries; robotjs sets the modifiers only, and system shortcuts such as ctrl+left/right (switch Space) then ignore the key (measured on macOS 27.2). Other keys stay on robotjs; add one to `MAC_FLAGGED_KEYS` only after measuring it.
 - A middle click posts left-button event types with the center button, carried over unchanged from the earlier `swift -e` code; it probably arrives as a left click (not measured).
-- Interpreted Swift (`swift file.swift`, as the activity border runs) costs about 0.2 s with a warm module cache, but 24 to 36 s with an empty one (after a Command Line Tools update, for instance). `prewarmSwift()` (`macos.ts`) compiles `import AppKit` in the background at server start for that reason. Anything that runs `swift` or `swiftc` checks `hasSwiftToolchain()` first, because without the Command Line Tools they open an install dialog that takes the focus.
+- Interpreted Swift (`swift file.swift`, as the activity border runs) costs about 0.2 s with a warm module cache, but 24 to 36 s with an empty one (after a Command Line Tools update, for instance). `prewarmSwift()` (`macos.ts`) compiles `import AppKit` in the background at server start for that reason; the compiled helper does not warm the cache once its binary is cached. Anything that runs `swift` or `swiftc` checks `hasSwiftToolchain()` first, because without the Command Line Tools they open an install dialog that takes the focus.
 - Overlay experiments do not work inside the Claude Code Bash sandbox: it blocks the WindowServer connection, so windows never appear and `CGWindowListCopyWindowInfo` returns nothing.
 
 ### Linux (X11) notes
@@ -42,7 +44,7 @@ CoDriver MCP Server (macOS / Windows / Linux X11)
 - Window geometry comes from `xwininfo`/`xprop`, never from `wmctrl -G` or `xdotool getwindowgeometry`: both add the frame offset twice.
 - Text is typed with `xdotool type` (stdin), not robotjs: robotjs assumes a US layout on X11 (`@` becomes `q` on a German keyboard).
 - robotjs scrolls horizontally with the opposite sign on X11; `InputController.scroll` compensates.
-- `scripts/atspi_tree.py`, `scripts/activity_overlay.py` and (macOS) `scripts/activity_overlay.swift` and `scripts/cgevents.swift` are shipped in the npm package (`files`) and resolved relative to `src/modules` / `dist/modules`.
+- `scripts/atspi_tree.py`, `scripts/activity_overlay.py` and (macOS) `scripts/activity_overlay.swift` and `scripts/mac_helper.swift` are shipped in the npm package (`files`) and resolved relative to `src/modules` / `dist/modules`.
 - The activity border (`activity-indicator.ts`) is created in `index.ts` and passed to `createServer`; tests call `createServer()` without it, so no overlay appears during test runs. It consists of override-redirect windows, so it never shows up in `wmctrl` listings or as the active window.
 
 ### Tech Stack
@@ -67,9 +69,9 @@ src/
   server.ts                   # McpServer setup + tool registration (registerTool API)
   modules/                    # Core engine modules
     screen-capture.ts         # Screenshot engine (screenshot-desktop / PowerShell+GDI + sharp)
-    input-controller.ts       # Mouse + keyboard (@jitsi/robotjs; macOS mouse and arrow keys via mac-events.ts)
-    mac-events.ts             # macOS: compiles, starts and talks to the Swift event helper (scripts/cgevents.swift)
-    window-manager.ts         # Window enumeration + control (AppleScript on macOS)
+    input-controller.ts       # Mouse + keyboard (@jitsi/robotjs; macOS mouse and arrow keys via mac-helper.ts)
+    mac-helper.ts             # macOS: compiles and runs the Swift helper (scripts/mac_helper.swift)
+    window-manager.ts         # Window enumeration + control (macOS: Swift helper + AppleScript)
     accessibility.ts          # UI Automation bridge (Phase 2)
     app-launcher.ts           # Launch / quit / is-running
     powershell.ts             # Shared helpers for the Windows implementations
@@ -86,7 +88,7 @@ scripts/
   atspi_tree.py               # Linux: dumps the AT-SPI accessibility tree as JSON (pyatspi)
   activity_overlay.py         # Linux: draws the activity border (GTK 3), controlled over stdin
   activity_overlay.swift      # macOS: draws the activity border (AppKit), same stdin protocol
-  cgevents.swift              # macOS: long-running helper that posts mouse and key events (CGEvent)
+  mac_helper.swift            # macOS: mouse/key events (long-running) and window list, app activation (one-shot)
 tests/                        # Test files (vitest)
   helpers/linux.ts            # Fake Linux session + shell commands routed by name
   screen-capture.test.ts      # ScreenCapture tests
