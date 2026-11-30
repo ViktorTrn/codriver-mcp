@@ -36,8 +36,10 @@ jobs:
         if: runner.os == 'Linux' && matrix.node == 24
         run: python3 -m py_compile scripts/atspi_tree.py scripts/activity_overlay.py
 
-      # The Swift helper is only compiled by the interpreter when the server starts it, so an
-      # error would show up as a missing border, not as a failing test
-      - name: Check Swift helper
+      # The Swift helpers are only compiled when the server first needs them, so an error would
+      # show up as a missing border or failing clicks, not as a failing test
+      - name: Check Swift helpers
         if: runner.os == 'macOS' && matrix.node == 24
-        run: swiftc -typecheck scripts/activity_overlay.swift
+        run: |
+          swiftc -typecheck scripts/activity_overlay.swift
+          swiftc -typecheck scripts/cgevents.swift

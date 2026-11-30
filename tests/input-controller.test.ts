@@ -30,13 +30,20 @@ vi.mock('node:child_process', () => ({
   spawn: vi.fn(),
 }));
 
+// macOS mouse and arrow keys go to the long-running Swift helper; its own tests are in mac-events.test.ts
+vi.mock('../src/modules/mac-events.js', () => ({
+  macEvents: { send: vi.fn(async () => {}) },
+}));
+
 import robot from '@jitsi/robotjs';
 import { execFile, spawn } from 'node:child_process';
 import { InputController } from '../src/modules/input-controller.js';
+import { macEvents } from '../src/modules/mac-events.js';
 import { stubLinux } from './helpers/linux.js';
 
 const mockExecFile = vi.mocked(execFile);
 const mockSpawn = vi.mocked(spawn);
+const mockSend = vi.mocked(macEvents.send);
 
 /** Fake process started via spawn: records its stdin and ends with the given outcome */
 function mockSpawnOutcome(outcome: { code?: number; stderr?: string; error?: Error } = {}) {
@@ -73,33 +80,30 @@ describe('InputController', () => {
       vi.unstubAllGlobals();
     });
 
-    it('should call Swift for left click', async () => {
+    it('should send a left click to the macOS event helper', async () => {
       await controller.click({ coordinate: [100, 200] });
 
-      expect(mockExecFile).toHaveBeenCalledWith(
-        'swift',
-        expect.any(Array),
-        expect.objectContaining({ timeout: 10000 }),
-        expect.any(Function)
-      );
-      // Swift code should contain the coordinates
-      const swiftArgs = mockExecFile.mock.calls[0][1] as string[];
-      expect(swiftArgs[1]).toContain('CGPoint(x: 100, y: 200)');
-      expect(swiftArgs[1]).toContain('.leftMouseDown');
+      expect(mockSend).toHaveBeenCalledWith('click 100 200 left 1', expect.any(Number));
+      expect(robot.mouseClick).not.toHaveBeenCalled();
+      expect(mockExecFile).not.toHaveBeenCalled();
     });
 
     it('should handle right-click', async () => {
       await controller.click({ coordinate: [50, 75], button: 'right' });
 
-      const swiftArgs = mockExecFile.mock.calls[0][1] as string[];
-      expect(swiftArgs[1]).toContain('.rightMouseDown');
+      expect(mockSend).toHaveBeenCalledWith('click 50 75 right 1', expect.any(Number));
     });
 
     it('should handle double-click', async () => {
       await controller.click({ coordinate: [300, 400], doubleClick: true });
 
-      const swiftArgs = mockExecFile.mock.calls[0][1] as string[];
-      expect(swiftArgs[1]).toContain('mouseEventClickState');
+      expect(mockSend).toHaveBeenCalledWith('click 300 400 left 2', expect.any(Number));
+    });
+
+    it('should report a failure of the event helper', async () => {
+      mockSend.mockRejectedValueOnce(new Error('CoDriver: the macOS event helper ended (SIGKILL)'));
+
+      await expect(controller.click({ coordinate: [1, 2] })).rejects.toThrow('event helper ended');
     });
   });
 
@@ -218,14 +222,13 @@ describe('InputController', () => {
       await controller.key({ key: 'ctrl+left' });
 
       expect(robot.keyTap).toHaveBeenCalledWith('left', ['control']);
-      expect(mockExecFile).not.toHaveBeenCalled();
+      expect(mockSend).not.toHaveBeenCalled();
     });
   });
 
   describe('key (macOS)', () => {
     // CGEventFlags: control 0x40000, shift 0x20000, command 0x100000,
     // numeric pad 0x200000, secondary fn 0x800000
-    const swiftScript = () => (mockExecFile.mock.calls[0]![1] as string[])[1]!;
 
     beforeEach(() => {
       vi.stubGlobal('process', { ...process, platform: 'darwin' });
@@ -239,39 +242,33 @@ describe('InputController', () => {
       await controller.key({ key: 'ctrl+left' });
 
       expect(robot.keyTap).not.toHaveBeenCalled();
-      expect(mockExecFile).toHaveBeenCalledWith('swift', ['-e', expect.any(String)], expect.anything(), expect.any(Function));
-      expect(swiftScript()).toContain('virtualKey: 123');
-      expect(swiftScript()).toContain(`rawValue: ${0x40000 | 0x200000 | 0x800000}`);
+      expect(mockSend).toHaveBeenCalledWith(`key 123 ${0x40000 | 0x200000 | 0x800000} 1`, expect.any(Number));
     });
 
     it('should combine several modifiers with the arrow key flags', async () => {
       await controller.key({ key: 'cmd+shift+up' });
 
-      expect(swiftScript()).toContain('virtualKey: 126');
-      expect(swiftScript()).toContain(`rawValue: ${0x100000 | 0x20000 | 0x200000 | 0x800000}`);
+      expect(mockSend).toHaveBeenCalledWith(`key 126 ${0x100000 | 0x20000 | 0x200000 | 0x800000} 1`, expect.any(Number));
     });
 
-    it('should repeat an arrow key within a single Swift call', async () => {
+    it('should repeat an arrow key within a single command', async () => {
       await controller.key({ key: 'down', repeat: 3 });
 
-      expect(mockExecFile).toHaveBeenCalledTimes(1);
-      expect(swiftScript()).toContain('virtualKey: 125');
-      expect(swiftScript()).toContain(`rawValue: ${0x200000 | 0x800000}`);
-      expect(swiftScript()).toContain('0..<3');
+      expect(mockSend).toHaveBeenCalledTimes(1);
+      expect(mockSend).toHaveBeenCalledWith(`key 125 ${0x200000 | 0x800000} 3`, expect.any(Number));
     });
 
-    it('should give the Swift call time for the largest repeat count (100 presses at 70 ms)', async () => {
+    it('should give the helper time for the largest repeat count (100 presses at 70 ms)', async () => {
       await controller.key({ key: 'right', repeat: 100 });
 
-      const options = mockExecFile.mock.calls[0]![2] as { timeout: number };
-      expect(options.timeout).toBeGreaterThanOrEqual(10000 + 100 * 70);
+      expect(mockSend.mock.calls[0]![1]).toBeGreaterThanOrEqual(100 * 70);
     });
 
     it('should press other keys via robotjs as before', async () => {
       await controller.key({ key: 'ctrl+c' });
 
       expect(robot.keyTap).toHaveBeenCalledWith('c', ['control']);
-      expect(mockExecFile).not.toHaveBeenCalled();
+      expect(mockSend).not.toHaveBeenCalled();
     });
   });
 
@@ -284,33 +281,29 @@ describe('InputController', () => {
       vi.unstubAllGlobals();
     });
 
-    it('should scroll down at position via Swift', async () => {
+    // scroll <x> <y> <vertical> <horizontal>: up and right are positive
+    it('should scroll down at position via the event helper', async () => {
       await controller.scroll({ coordinate: [500, 500], direction: 'down', amount: 3 });
 
-      const swiftArgs = mockExecFile.mock.calls[0][1] as string[];
-      expect(swiftArgs[1]).toContain('CGPoint(x: 500, y: 500)');
-      expect(swiftArgs[1]).toContain('wheel1: Int32(-3)');
+      expect(mockSend).toHaveBeenCalledWith('scroll 500 500 -3 0', expect.any(Number));
     });
 
     it('should scroll up at position', async () => {
       await controller.scroll({ coordinate: [100, 100], direction: 'up', amount: 5 });
 
-      const swiftArgs = mockExecFile.mock.calls[0][1] as string[];
-      expect(swiftArgs[1]).toContain('wheel1: Int32(5)');
+      expect(mockSend).toHaveBeenCalledWith('scroll 100 100 5 0', expect.any(Number));
     });
 
     it('should scroll left', async () => {
       await controller.scroll({ coordinate: [0, 0], direction: 'left', amount: 2 });
 
-      const swiftArgs = mockExecFile.mock.calls[0][1] as string[];
-      expect(swiftArgs[1]).toContain('wheel2: Int32(-2)');
+      expect(mockSend).toHaveBeenCalledWith('scroll 0 0 0 -2', expect.any(Number));
     });
 
     it('should scroll right', async () => {
       await controller.scroll({ coordinate: [0, 0], direction: 'right', amount: 4 });
 
-      const swiftArgs = mockExecFile.mock.calls[0][1] as string[];
-      expect(swiftArgs[1]).toContain('wheel2: Int32(4)');
+      expect(mockSend).toHaveBeenCalledWith('scroll 0 0 0 4', expect.any(Number));
     });
   });
 
@@ -323,28 +316,22 @@ describe('InputController', () => {
       vi.unstubAllGlobals();
     });
 
-    it('should drag via Swift with start and end coordinates', async () => {
+    it('should drag via the event helper with start and end coordinates', async () => {
       await controller.drag({
         startCoordinate: [100, 200],
         endCoordinate: [300, 400],
       });
 
-      const swiftArgs = mockExecFile.mock.calls[0][1] as string[];
-      expect(swiftArgs[1]).toContain('CGPoint(x: 100, y: 200)');
-      expect(swiftArgs[1]).toContain('CGPoint(x: 300, y: 400)');
-      expect(swiftArgs[1]).toContain('.leftMouseDown');
-      expect(swiftArgs[1]).toContain('.leftMouseDragged');
-      expect(swiftArgs[1]).toContain('.leftMouseUp');
+      expect(mockSend).toHaveBeenCalledWith('drag 100 200 300 400', expect.any(Number));
     });
 
-    it('should use smooth drag with steps', async () => {
+    it('should give the helper time for the whole drag (two pauses of 50 ms, 20 steps of 10 ms)', async () => {
       await controller.drag({
         startCoordinate: [0, 0],
         endCoordinate: [100, 100],
       });
 
-      const swiftArgs = mockExecFile.mock.calls[0][1] as string[];
-      expect(swiftArgs[1]).toContain('let steps = 20');
+      expect(mockSend.mock.calls[0]![1]).toBeGreaterThanOrEqual(300);
     });
   });
 

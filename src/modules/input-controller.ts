@@ -1,19 +1,16 @@
 /**
  * InputController Module
- * Mouse: Swift/CGEvent on macOS (robotjs moveMouse broken on Sequoia), robotjs on Windows
- *        and Linux (X11, via the XTest extension)
+ * Mouse: CGEvent on macOS through the Swift event helper (mac-events.ts; robotjs moveMouse is
+ *        broken on Sequoia), robotjs on Windows and Linux (X11, via the XTest extension)
  * Keyboard: robotjs (cross-platform); text on Linux is typed with xdotool, because robotjs
- *        assumes a US keyboard layout there; arrow keys on macOS go through Swift/CGEvent,
- *        because robotjs leaves out the device flags that system shortcuts check
+ *        assumes a US keyboard layout there; arrow keys on macOS go through the Swift event
+ *        helper, because robotjs leaves out the device flags that system shortcuts check
  */
 
 import robot from '@jitsi/robotjs';
-import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
 import { assertX11, runToolWithInput } from './linux.js';
+import { macEvents } from './mac-events.js';
 import type { ClickOptions, TypeOptions, KeyOptions, ScrollOptions, DragOptions } from '../types/index.js';
-
-const execFileAsync = promisify(execFile);
 
 // Map user-friendly key names to robotjs key names
 const KEY_MAP: Record<string, string> = {
@@ -126,16 +123,6 @@ function resolveKey(name: string, combination: string): string {
         'pagedown, f1-f24, insert, printscreen, plus) or a modifier (ctrl, alt, shift, super/win/cmd/meta).'
       : `Empty key in "${combination}". Write the plus key as "plus", e.g. "ctrl+plus".`,
   );
-}
-
-/**
- * Execute a Swift snippet that posts CGEvents: mouse operations, and keys robotjs cannot
- * send correctly. The CGEvent API works reliably on macOS Sequoia and later.
- */
-async function swiftEvents(code: string, timeoutMs = 10000): Promise<string> {
-  const script = `import CoreGraphics\n${code}`;
-  const { stdout } = await execFileAsync('swift', ['-e', script], { timeout: timeoutMs });
-  return stdout.trim();
 }
 
 export class InputController {
@@ -304,90 +291,24 @@ export class InputController {
     }
   }
 
-  // --- macOS Swift/CGEvent implementations ---
+  // --- macOS: commands for the Swift event helper (scripts/cgevents.swift) ---
+  // The second argument of send() is how long the helper pauses between the events.
 
-  /** Press a key with explicit device flags, like a physical key; all repeats in one Swift call */
+  /** Press a key with explicit device flags, like a physical key; all repeats in one command */
   private async keyMacOS(keyCode: number, keyFlags: number, modifiers: string[], repeat: number): Promise<void> {
     const flags = modifiers.reduce((all, modifier) => all | (MAC_MODIFIER_FLAGS[modifier] ?? 0), keyFlags);
     // Per press: 10 ms after key down and after key up, 50 ms before the next press (as robotjs)
-    const pressMs = 70;
-    const code = `
-let source = CGEventSource(stateID: .hidSystemState)
-let flags = CGEventFlags(rawValue: ${flags})
-for i in 0..<${repeat} {
-    if i > 0 { usleep(50000) }
-    for down in [true, false] {
-        let event = CGEvent(keyboardEventSource: source, virtualKey: ${keyCode}, keyDown: down)
-        event?.flags = flags
-        event?.post(tap: .cghidEventTap)
-        usleep(10000)
-    }
-}
-`;
-    // The usual 10 s cover compiling the snippet; the presses come on top
-    await swiftEvents(code, 10000 + repeat * pressMs);
+    await macEvents.send(`key ${keyCode} ${flags} ${repeat}`, repeat * 70);
   }
 
   private async clickMacOS(x: number, y: number, button: string, doubleClick: boolean): Promise<void> {
-    const mouseButton = button === 'right' ? '.right' : button === 'middle' ? '.center' : '.left';
-    const downType = button === 'right' ? '.rightMouseDown' : '.leftMouseDown';
-    const upType = button === 'right' ? '.rightMouseUp' : '.leftMouseUp';
-    const point = `CGPoint(x: ${x}, y: ${y})`;
-
-    let code = `
-CGWarpMouseCursorPosition(${point})
-// Small delay for cursor to settle
-usleep(10000)
-let down = CGEvent(mouseEventSource: nil, mouseType: ${downType}, mouseCursorPosition: ${point}, mouseButton: ${mouseButton})
-let up = CGEvent(mouseEventSource: nil, mouseType: ${upType}, mouseCursorPosition: ${point}, mouseButton: ${mouseButton})
-down?.post(tap: .cghidEventTap)
-up?.post(tap: .cghidEventTap)
-`;
-
-    if (doubleClick) {
-      code += `
-usleep(50000)
-let down2 = CGEvent(mouseEventSource: nil, mouseType: ${downType}, mouseCursorPosition: ${point}, mouseButton: ${mouseButton})
-let up2 = CGEvent(mouseEventSource: nil, mouseType: ${upType}, mouseCursorPosition: ${point}, mouseButton: ${mouseButton})
-down2?.setIntegerValueField(.mouseEventClickState, value: 2)
-up2?.setIntegerValueField(.mouseEventClickState, value: 2)
-down2?.post(tap: .cghidEventTap)
-up2?.post(tap: .cghidEventTap)
-`;
-    }
-
-    await swiftEvents(code);
+    // 10 ms for the cursor to settle, 50 ms before the second click of a double click
+    await macEvents.send(`click ${x} ${y} ${button} ${doubleClick ? 2 : 1}`, doubleClick ? 60 : 10);
   }
 
   private async dragMacOS(sx: number, sy: number, ex: number, ey: number): Promise<void> {
-    const code = `
-let startPoint = CGPoint(x: ${sx}, y: ${sy})
-let endPoint = CGPoint(x: ${ex}, y: ${ey})
-
-CGWarpMouseCursorPosition(startPoint)
-usleep(50000)
-
-let mouseDown = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: startPoint, mouseButton: .left)
-mouseDown?.post(tap: .cghidEventTap)
-usleep(50000)
-
-// Smooth drag in steps
-let steps = 20
-for i in 1...steps {
-    let progress = Double(i) / Double(steps)
-    let currentX = Double(startPoint.x) + (Double(endPoint.x) - Double(startPoint.x)) * progress
-    let currentY = Double(startPoint.y) + (Double(endPoint.y) - Double(startPoint.y)) * progress
-    let currentPoint = CGPoint(x: currentX, y: currentY)
-    let drag = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDragged, mouseCursorPosition: currentPoint, mouseButton: .left)
-    drag?.post(tap: .cghidEventTap)
-    usleep(10000)
-}
-
-let mouseUp = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: endPoint, mouseButton: .left)
-mouseUp?.post(tap: .cghidEventTap)
-`;
-
-    await swiftEvents(code);
+    // 50 ms after moving there, 50 ms after pressing, 20 steps of 10 ms
+    await macEvents.send(`drag ${sx} ${sy} ${ex} ${ey}`, 300);
   }
 
   private async scrollMacOS(x: number, y: number, direction: string, amount: number): Promise<void> {
@@ -399,15 +320,7 @@ mouseUp?.post(tap: .cghidEventTap)
       case 'left': dx = -amount; break;
       case 'right': dx = amount; break;
     }
-
-    const code = `
-CGWarpMouseCursorPosition(CGPoint(x: ${x}, y: ${y}))
-usleep(10000)
-let scrollEvent = CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 2, wheel1: Int32(${dy}), wheel2: Int32(${dx}), wheel3: 0)
-scrollEvent?.post(tap: CGEventTapLocation.cghidEventTap)
-`;
-
-    await swiftEvents(code);
+    await macEvents.send(`scroll ${x} ${y} ${dy} ${dx}`, 10);
   }
 }
 

@@ -17,6 +17,7 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { createServer } from './server.js';
 import { createActivityIndicator } from './modules/activity-indicator.js';
 import { prewarmSwift } from './modules/macos.js';
+import { macEvents } from './modules/mac-events.js';
 import { startHttpTransport } from './transport/streamable-http.js';
 
 interface CliArgs {
@@ -128,7 +129,9 @@ Remote Configuration (HTTP transport):
     process.exit(0);
   }
 
-  // macOS: fill Swift's module cache before the first click or key press needs it, see macos.ts
+  // macOS, in the background: build the mouse and key event helper before the first click needs
+  // it (mac-events.ts), and fill Swift's module cache for the activity border (macos.ts)
+  macEvents.prepare();
   prewarmSwift();
 
   // Border around the screen while tools are running (macOS, Linux), see activity-indicator.ts
