@@ -474,14 +474,17 @@ export function createServer({ indicator }: ServerOptions = {}): McpServer {
     {
       title: 'Desktop Read UI',
       description:
-        'Read the accessibility tree of the frontmost window or a specific app. ' +
+        'Read the accessibility tree of the focused window or of one window chosen by windowTitle. ' +
         'Returns UI elements with ref IDs that can be used with desktop_click and desktop_type. ' +
         'Use filter "interactive" to show only buttons, text fields, etc.',
       inputSchema: {
         windowTitle: z
           .string()
           .optional()
-          .describe('App/process name to read (substring match). Omit for frontmost app.'),
+          .describe(
+            "Part of the window title (ignoring case). On macOS an app name works too and reads that app's " +
+            'focused window, also a minimized or hidden one. Omit for the focused window.'
+          ),
         depth: z
           .number()
           .min(1)
@@ -506,14 +509,16 @@ export function createServer({ indicator }: ServerOptions = {}): McpServer {
 
       const tree = accessibilityReader.formatTree(elements);
       const count = countElements(elements);
+      // Which of several identically titled windows was read
+      const note = accessibilityReader.lastNote ? `\n${accessibilityReader.lastNote}` : '';
 
       return {
         content: [
           {
             type: 'text' as const,
-            text: tree
+            text: (tree
               ? `UI Tree (${count} elements):\n${tree}`
-              : 'No UI elements found. Is the app focused? Are accessibility permissions granted?',
+              : 'No UI elements found. Is the app focused? Are accessibility permissions granted?') + note,
           },
         ],
       };
@@ -526,7 +531,7 @@ export function createServer({ indicator }: ServerOptions = {}): McpServer {
       title: 'Desktop Find',
       description:
         'Find UI elements by name, role, or value. Returns matching elements with ref IDs. ' +
-        'Searches the accessibility tree of the frontmost window. ' +
+        'Searches the accessibility tree of the focused window, or of the window chosen by windowTitle. ' +
         'Use desktop_read_ui first to populate the tree, or this tool will read it automatically.',
       inputSchema: {
         query: z
@@ -535,7 +540,10 @@ export function createServer({ indicator }: ServerOptions = {}): McpServer {
         windowTitle: z
           .string()
           .optional()
-          .describe('App/process name to search (substring match). Omit for frontmost app.'),
+          .describe(
+            "Part of the window title (ignoring case). On macOS an app name works too and searches that app's " +
+            'focused window, also a minimized or hidden one. Omit for the focused window.'
+          ),
       },
       annotations: {
         readOnlyHint: true,
@@ -550,13 +558,14 @@ export function createServer({ indicator }: ServerOptions = {}): McpServer {
       });
 
       const matches = accessibilityReader.findElements(elements, query);
+      const note = accessibilityReader.lastNote ? `\n${accessibilityReader.lastNote}` : '';
 
       if (matches.length === 0) {
         return {
           content: [
             {
               type: 'text' as const,
-              text: `No elements found matching "${query}".`,
+              text: `No elements found matching "${query}".${note}`,
             },
           ],
         };
@@ -575,7 +584,7 @@ export function createServer({ indicator }: ServerOptions = {}): McpServer {
         content: [
           {
             type: 'text' as const,
-            text: `Found ${matches.length} element(s) matching "${query}":\n${lines.join('\n')}`,
+            text: `Found ${matches.length} element(s) matching "${query}":\n${lines.join('\n')}${note}`,
           },
         ],
       };

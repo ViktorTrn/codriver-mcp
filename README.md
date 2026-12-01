@@ -27,7 +27,7 @@ CoDriver is an MCP server that gives Claude control over any desktop application
 
 | Platform | Status | Mouse/Keyboard | Window Mgmt | Accessibility | Screenshots | OCR |
 |----------|--------|---------------|-------------|---------------|-------------|-----|
-| **macOS** | Supported | Swift/CGEvent + robotjs | Swift/CoreGraphics | JXA/osascript | screenshot-desktop | tesseract.js |
+| **macOS** | Supported | Swift/CGEvent + robotjs | Swift/CoreGraphics | Swift helper, Accessibility API | screenshot-desktop | tesseract.js |
 | **Windows** | Supported | robotjs | PowerShell + Win32 P/Invoke | PowerShell + UI Automation | PowerShell + GDI | tesseract.js |
 | **Linux (X11)** | Supported | robotjs (XTest), xdotool for text | wmctrl + xdotool + xwininfo/xprop | AT-SPI via pyatspi | screenshot-desktop (ImageMagick) | tesseract.js |
 | Linux (Wayland) | Not supported | - | - | - | - | - |
@@ -215,6 +215,14 @@ The recommended workflow mirrors Chrome's accessibility approach:
 
 This is more reliable than coordinate-based clicking since elements are identified semantically.
 
+On macOS `desktop_read_ui` reads one window: the focused one, or the one `windowTitle` names. An
+app name reads that app's focused window, also a minimized or hidden one, and needs no Screen
+Recording permission; otherwise the text is matched against window titles, by the same rules as
+for window screenshots below. The tree is read through the Accessibility API
+in CoDriver's Swift helper, which asks for all attributes of an element at once; a TextEdit window
+of 49 elements takes about 0.2 s, where the former AppleScript route took 35 s. As on Linux, a
+tree stops at 2000 elements, 500 children per element and 2000 characters of text per element.
+
 ## Window Screenshots
 
 `desktop_screenshot` with `windowTitle` captures a single window. A window whose whole title
@@ -277,7 +285,7 @@ CoDriver MCP Server (Node.js/TypeScript)
         +-- ScreenCapture       screenshot-desktop (macOS, Linux) | C# helper, GDI (Windows), sharp
         +-- InputController     Swift/CGEvent (macOS) | robotjs (Windows, Linux) + xdotool for text (Linux)
         +-- WindowManager       Swift/CoreGraphics (macOS) | C# helper, Win32 (Windows) | wmctrl+xdotool (Linux)
-        +-- AccessibilityReader JXA/osascript (macOS) | C# helper, UIA (Windows) | pyatspi helper (Linux)
+        +-- AccessibilityReader Swift helper, AX API (macOS) | C# helper, UIA (Windows) | pyatspi helper (Linux)
         +-- AppLauncher         AppleScript (macOS) | PowerShell (Windows) | gtk-launch+pgrep+wmctrl (Linux)
         +-- OcrEngine           tesseract.js (cross-platform)
 ```
@@ -291,7 +299,7 @@ CoDriver MCP Server (Node.js/TypeScript)
 | Screenshots | screenshot-desktop + sharp | GDI in `scripts/win_helper.cs`, compiled by PowerShell at start (no helper exe, antivirus-safe) + sharp | screenshot-desktop (ImageMagick `import`, xrandr) + sharp |
 | Mouse Input | Swift/CGEvent | @jitsi/robotjs | @jitsi/robotjs (XTest) |
 | Keyboard Input | @jitsi/robotjs | same | @jitsi/robotjs for keys, `xdotool type` for text |
-| Accessibility | JXA / osascript | UI Automation (System.Windows.Automation) in the same C# helper | AT-SPI via `scripts/atspi_tree.py` (pyatspi) |
+| Accessibility | Accessibility API (AXUIElement) in the same Swift helper | UI Automation (System.Windows.Automation) in the same C# helper | AT-SPI via `scripts/atspi_tree.py` (pyatspi) |
 | Window Management | Swift/CoreGraphics | Win32 P/Invoke in the same C# helper | wmctrl, xdotool, xwininfo, xprop |
 | App Launcher | AppleScript / osascript | PowerShell (Start-Process / Stop-Process) | gtk-launch, pgrep, wmctrl |
 | OCR | tesseract.js | same | same |

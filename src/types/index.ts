@@ -139,7 +139,7 @@ export interface TypeWithRefOptions extends TypeOptions {
   ref?: string;
 }
 
-/** Raw UI element before ref assignment (from JXA on macOS, UIA on Windows, AT-SPI on Linux) */
+/** Raw UI element before ref assignment (from the AX API on macOS, UIA on Windows, AT-SPI on Linux) */
 export interface RawUIElement {
   role: string | null;
   title: string | null;

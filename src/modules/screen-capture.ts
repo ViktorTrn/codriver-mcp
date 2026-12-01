@@ -18,6 +18,7 @@ import { tmpdir } from 'node:os';
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { windowManager } from './window-manager.js';
+import { pickWindow, windowsTitled } from './window-match.js';
 import { winHelper } from './win-helper.js';
 import { assertX11 } from './linux.js';
 import type { ScreenshotOptions, ScreenshotResult, DisplayInfo, Region, Coordinate, WindowInfo } from '../types/index.js';
@@ -143,62 +144,6 @@ function captureMacWindow(win: WindowInfo): Promise<Buffer> {
       }
     });
   });
-}
-
-/** Windows whose title contains windowTitle, ignoring case; throws if there is none */
-function windowsTitled(windows: WindowInfo[], windowTitle: string): WindowInfo[] {
-  const needle = windowTitle.toLowerCase();
-  const matches = windows.filter((w) => w.title.toLowerCase().includes(needle));
-  if (matches.length === 0) {
-    throw new Error(`Window with title containing "${windowTitle}" not found`);
-  }
-  return matches;
-}
-
-/**
- * The one window among the matches that windowTitle means. A whole title (ignoring case) wins over
- * titles that merely contain it, and windows that cannot be captured drop out. Several remaining
- * windows with different titles are an error: capturing any one of them could show the caller a
- * window it did not mean, and a longer part of the title tells them apart. Windows with identical
- * titles cannot be told apart by title, so the focused one is taken, or else the first in the
- * window list, with a note naming the others.
- */
-function pickWindow(
-  matches: WindowInfo[],
-  windowTitle: string,
-  capturable: (win: WindowInfo) => boolean,
-): { window: WindowInfo; note?: string } {
-  const needle = windowTitle.toLowerCase();
-  const exact = matches.filter((w) => w.title.toLowerCase() === needle);
-  const pool = exact.length > 0 ? exact : matches;
-  const candidates = pool.filter(capturable);
-  if (candidates.length === 1) return { window: candidates[0]! };
-  if (candidates.length === 0) {
-    throw new Error(
-      `Window "${pool[0]!.title}" is not visible on any display (minimized or on another workspace?)`
-    );
-  }
-
-  const [first, ...others] = candidates as [WindowInfo, ...WindowInfo[]];
-  if (others.every((w) => w.title.toLowerCase() === first.title.toLowerCase())) {
-    // Per window on Windows and Linux; per app on macOS, where it singles out none of an app's windows
-    const focused = candidates.filter((w) => w.isFocused);
-    if (focused.length === 1) return { window: focused[0]! };
-    const where = (w: WindowInfo) => `(${w.x}, ${w.y}), ${w.width}x${w.height}`;
-    return {
-      window: first,
-      note:
-        `${candidates.length} windows are titled exactly "${first.title}"; this is the first in the window list ` +
-        `(the frontmost on macOS and Windows) at ${where(first)}. The others: ${others.map(where).join('; ')}. ` +
-        'To capture another one, bring it to the front first, e.g. by clicking it.',
-    };
-  }
-  const shown = candidates.slice(0, 10).map((w) => `"${w.title}" (${w.processName})`).join(', ');
-  const rest = candidates.length > 10 ? ` and ${candidates.length - 10} more` : '';
-  throw new Error(
-    `Window title "${windowTitle}" matches ${candidates.length} windows: ${shown}${rest}. ` +
-    'Pass the whole title or a longer part of it to pick one.'
-  );
 }
 
 /** Intersection of two rectangles, or null if they do not overlap */

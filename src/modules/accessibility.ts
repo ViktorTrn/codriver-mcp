@@ -1,22 +1,36 @@
 /**
  * Accessibility Module
- * macOS: JXA (JavaScript for Automation) via osascript
+ * macOS: Accessibility API (AXUIElement) in the compiled Swift helper (mac-helper.ts, `mac_helper ui`)
  * Windows: UI Automation (System.Windows.Automation) in the long-running C# helper (win-helper.ts)
  * Linux (X11): AT-SPI via a Python helper script using pyatspi (scripts/atspi_tree.py)
  * Provides UI element enumeration with ref IDs for programmatic interaction.
  */
 
-import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { promisify } from 'node:util';
 import { winHelper } from './win-helper.js';
+import { macHelper } from './mac-helper.js';
+import { windowManager } from './window-manager.js';
+import { emptyListHint, pickWindow } from './window-match.js';
 import { assertX11, runTool } from './linux.js';
 import type { UIElement, ReadUIOptions, RawUIElement, Region } from '../types/index.js';
 
-const execFileAsync = promisify(execFile);
-
 /** Large trees take a while; the former per-call PowerShell had the same limit */
 const UIA_TIMEOUT_MS = 60_000;
+
+/** The Swift helper stops reading after 20 s and returns what it has; this leaves it room */
+const MAC_UI_TIMEOUT_MS = 30_000;
+
+/** A tree of 2000 elements with long texts stays well below this */
+const MAC_UI_MAX_BUFFER = 10 * 1024 * 1024;
+
+/** Exit code of `mac_helper ui` when the Accessibility permission is missing */
+const MAC_HELPER_NOT_TRUSTED = 3;
+
+/** Exit code of `mac_helper ui <depth> app <name>` when no running app has that name */
+const MAC_HELPER_NO_APP = 4;
+
+/** No app matched the name, so it is tried as a window title */
+class NoMatchingApp extends Error {}
 
 /** AT-SPI helper script; two levels up from both src/modules and dist/modules */
 const ATSPI_SCRIPT = fileURLToPath(new URL('../../scripts/atspi_tree.py', import.meta.url));
@@ -49,16 +63,23 @@ export class AccessibilityReader {
   private _refCounter = 0;
 
   /**
+   * Why the last read took the window it took where its title alone did not single it out
+   * (windows with identical titles, see pickWindow); undefined otherwise. macOS only.
+   */
+  lastNote: string | undefined;
+
+  /**
    * Read the accessibility tree of a window or the frontmost app.
    */
   async readUI(options: ReadUIOptions = {}): Promise<UIElement[]> {
     const { windowTitle, filter = 'all' } = options;
     // The tool schema allows a fractional depth; the readers take a whole number
     const depth = Math.trunc(options.depth ?? 10);
+    this.lastNote = undefined;
 
     let rawTree: RawUIElement[];
     if (process.platform === 'darwin') {
-      rawTree = await this.readTreeJXA(windowTitle, depth);
+      rawTree = await this.readTreeMac(windowTitle, depth);
     } else if (process.platform === 'win32') {
       rawTree = await this.readTreeUIA(windowTitle, depth);
     } else if (process.platform === 'linux') {
@@ -92,126 +113,58 @@ export class AccessibilityReader {
     return [Math.round(x + w / 2), Math.round(y + h / 2)];
   }
 
-  // --- macOS JXA Implementation ---
+  // --- macOS: Accessibility API in the Swift helper ---
 
-  private async readTreeJXA(windowTitle: string | undefined, maxDepth: number): Promise<RawUIElement[]> {
-    const safeTitle = windowTitle?.replace(/'/g, "\\'") ?? '';
-
-    const script = `
-      ObjC.import('stdlib');
-
-      const systemEvents = Application('System Events');
-      var targetProcess = null;
-      ${windowTitle ? `
-      // First try matching by process name
-      var byName = systemEvents.processes.whose({ name: { _contains: '${safeTitle}' } });
-      if (byName.length > 0) {
-        targetProcess = byName[0];
-      } else {
-        // Fallback: search window titles across all processes
-        var allProcs = systemEvents.processes();
-        for (var pi = 0; pi < allProcs.length; pi++) {
-          try {
-            var wins = allProcs[pi].windows();
-            for (var wi = 0; wi < wins.length; wi++) {
-              try {
-                var wTitle = wins[wi].name();
-                if (wTitle && wTitle.indexOf('${safeTitle}') !== -1) {
-                  targetProcess = allProcs[pi];
-                  break;
-                }
-              } catch(e) {}
-            }
-            if (targetProcess) break;
-          } catch(e) {}
-        }
-      }
-      ` : `
-      targetProcess = systemEvents.processes.whose({ frontmost: true })[0];
-      `}
-
-      function readElement(elem, depth, maxDepth) {
-        if (depth > maxDepth) return null;
-        try {
-          var role = null, title = null, desc = null, val = null, enabled = null;
-          var pos = null, sz = null;
-
-          try { role = elem.role(); } catch(e) {}
-          try { title = elem.title(); } catch(e) {}
-          try { desc = elem.description(); } catch(e) {}
-          try { val = elem.value(); if (typeof val === 'object') val = String(val); } catch(e) {}
-          try { enabled = elem.enabled(); } catch(e) {}
-          try { pos = elem.position(); } catch(e) {}
-          try { sz = elem.size(); } catch(e) {}
-
-          var children = [];
-          if (depth < maxDepth) {
-            try {
-              var uiElems = elem.uiElements();
-              for (var i = 0; i < uiElems.length; i++) {
-                var child = readElement(uiElems[i], depth + 1, maxDepth);
-                if (child) children.push(child);
-              }
-            } catch(e) {}
-          }
-
-          return {
-            role: role,
-            title: title,
-            description: desc,
-            value: val,
-            enabled: enabled,
-            position: pos ? [pos[0], pos[1]] : null,
-            size: sz ? [sz[0], sz[1]] : null,
-            children: children
-          };
-        } catch(e) {
-          return null;
-        }
-      }
-
-      var results = [];
-      if (targetProcess) {
-        try {
-          var windows = targetProcess.windows();
-          for (var w = 0; w < windows.length; w++) {
-            var winElem = readElement(windows[w], 0, ${maxDepth});
-            if (winElem) results.push(winElem);
-          }
-        } catch(e) {
-          // If window access fails, try UI elements directly
-          try {
-            var uiElems = targetProcess.uiElements();
-            for (var u = 0; u < uiElems.length; u++) {
-              var elem = readElement(uiElems[u], 0, ${maxDepth});
-              if (elem) results.push(elem);
-            }
-          } catch(e2) {}
-        }
-      }
-
-      JSON.stringify(results);
-    `;
+  /**
+   * Read one window's tree with `mac_helper ui`, which asks the Accessibility API for all
+   * attributes of an element at once. Without a name it reads the focused window. A name is tried
+   * as an app name first, in the helper, which finds running apps without the window list: also
+   * with minimized or hidden windows and without the Screen Recording permission. Only if no app
+   * matches is it a window title, resolved against the window list like a screenshot's.
+   */
+  private async readTreeMac(windowTitle: string | undefined, maxDepth: number): Promise<RawUIElement[]> {
+    const depth = String(maxDepth);
+    if (!windowTitle?.trim()) return this.macTree(['ui', depth]);
 
     try {
-      const { stdout } = await execFileAsync('osascript', ['-l', 'JavaScript', '-e', script], {
-        maxBuffer: 10 * 1024 * 1024,
-        timeout: 60000,
-      });
-
-      const trimmed = stdout.trim();
-      if (!trimmed) return [];
-      return JSON.parse(trimmed) as RawUIElement[];
+      return await this.macTree(['ui', depth, 'app', windowTitle]);
     } catch (error) {
-      const msg = error instanceof Error ? error.message : String(error);
-      if (msg.includes('not allowed assistive access') || msg.includes('accessibility')) {
+      if (!(error instanceof NoMatchingApp)) throw error;
+    }
+
+    const windows = await windowManager.listWindows();
+    const needle = windowTitle.toLowerCase();
+    const titled = windows.filter((w) => w.title.toLowerCase().includes(needle));
+    if (titled.length === 0) {
+      throw new Error(`No app or window matching "${windowTitle}" found${emptyListHint(windows)}`);
+    }
+    const { window, note } = pickWindow(titled, windowTitle);
+    this.lastNote = note;
+    return this.macTree(['ui', depth, String(window.id)]);
+  }
+
+  /** Run `mac_helper ui` with these arguments and parse the tree it prints */
+  private async macTree(args: string[]): Promise<RawUIElement[]> {
+    let stdout: string;
+    try {
+      stdout = await macHelper.query(args, { timeoutMs: MAC_UI_TIMEOUT_MS, maxBuffer: MAC_UI_MAX_BUFFER });
+    } catch (error) {
+      const err = error as { code?: unknown; stderr?: unknown } | null;
+      if (err?.code === MAC_HELPER_NOT_TRUSTED) {
         throw new Error(
           'Accessibility permissions not granted. ' +
           'Go to System Settings > Privacy & Security > Accessibility and enable your terminal app.'
         );
       }
-      throw new Error(`Failed to read accessibility tree: ${msg}`);
+      if (err?.code === MAC_HELPER_NO_APP) throw new NoMatchingApp();
+      // The helper explains what went wrong on stderr
+      const reason = String(err?.stderr ?? '').trim() || (error instanceof Error ? error.message : String(error));
+      throw new Error(`Failed to read accessibility tree: ${reason}`);
     }
+
+    const trimmed = stdout.trim();
+    if (!trimmed || trimmed === '[]') return [];
+    return JSON.parse(trimmed) as RawUIElement[];
   }
 
   // --- Windows UIA Implementation ---

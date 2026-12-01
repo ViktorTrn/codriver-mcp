@@ -7,9 +7,10 @@
  * - send(): mouse and arrow-key events go to one long-running instance, one command per line
  *   over stdin and one answer per line back. Well under a millisecond per command, where a
  *   swift -e snippet cost about 0.2 s (measured on macOS 27.2).
- * - query(): window list and app activation run a fresh instance per call (about 40 ms). A
- *   long-running process would see a stale frontmost app: AppKit refreshes it only on turns of
- *   the main run loop, which a helper waiting on stdin never makes (measured).
+ * - query(): window list, app activation and the accessibility tree run a fresh instance per call
+ *   (about 40 ms to start). A long-running process would see a stale frontmost app: AppKit
+ *   refreshes it only on turns of the main run loop, which a helper waiting on stdin never makes
+ *   (measured).
  */
 
 import { execFile, spawn } from 'node:child_process';
@@ -49,6 +50,14 @@ const HELPER_FILE = /^mac-helper-[0-9a-f]{16}-\w+(?:\.\d+\.tmp)?$/;
 
 type Helper = ChildProcessByStdio<Writable, Readable, null>;
 
+/** Limits of a one-shot query */
+export interface QueryOptions {
+  /** How long it may run; 10 s by default */
+  timeoutMs?: number;
+  /** Bytes of output it may print; Node's default (1 MiB) otherwise */
+  maxBuffer?: number;
+}
+
 interface Pending {
   resolve: () => void;
   reject: (error: Error) => void;
@@ -80,11 +89,19 @@ export class MacHelper {
     return result;
   }
 
-  /** Run the helper once with these arguments and return what it prints */
-  async query(args: string[]): Promise<string> {
+  /**
+   * Run the helper once with these arguments and return what it prints. A query with a large
+   * answer (the accessibility tree) asks for more time and a larger output buffer.
+   */
+  async query(args: string[], { timeoutMs = QUERY_TIMEOUT_MS, maxBuffer }: QueryOptions = {}): Promise<string> {
     const binary = await this.compiled();
     try {
-      const { stdout } = await execFileAsync(binary, args, { timeout: QUERY_TIMEOUT_MS });
+      const { stdout, stderr } = await execFileAsync(binary, args, {
+        timeout: timeoutMs,
+        ...(maxBuffer !== undefined ? { maxBuffer } : {}),
+      });
+      // Notes such as a truncated tree; the answer itself is on stdout
+      if (stderr.trim()) console.error(stderr.trim());
       return stdout;
     } catch (error) {
       this.forgetMissingBinary(error);

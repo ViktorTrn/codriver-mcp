@@ -10,45 +10,59 @@ vi.mock('../src/modules/win-helper.js', () => ({
   winHelper: { request: vi.fn() },
 }));
 
+// macOS reads the AX tree in the compiled Swift helper and finds titled windows in the window list
+vi.mock('../src/modules/mac-helper.js', () => ({
+  macHelper: { query: vi.fn() },
+}));
+
+vi.mock('../src/modules/window-manager.js', () => ({
+  windowManager: { listWindows: vi.fn() },
+}));
+
 import { execFile } from 'node:child_process';
 import { AccessibilityReader } from '../src/modules/accessibility.js';
 import { winHelper } from '../src/modules/win-helper.js';
+import { macHelper } from '../src/modules/mac-helper.js';
+import { windowManager } from '../src/modules/window-manager.js';
 import { callsOf, exitError, mockCommands, stubLinux } from './helpers/linux.js';
 
 const mockExecFile = vi.mocked(execFile);
 const mockRequest = vi.mocked(winHelper.request);
+const mockQuery = vi.mocked(macHelper.query);
+const mockListWindows = vi.mocked(windowManager.listWindows);
 
 /** Answer the Windows helper's uia command with this tree */
 function mockUiaResponse(tree: unknown) {
   mockRequest.mockResolvedValue(JSON.stringify(tree));
 }
 
-// Helper to mock osascript/powershell response
-function mockExecResponse(jsonData: unknown) {
-  mockExecFile.mockImplementation((...args: unknown[]) => {
-    const cb = args.find((a, i) => typeof a === 'function' && i >= 2) as
-      | ((err: Error | null, result: { stdout: string; stderr: string }) => void)
-      | undefined;
-    if (cb) {
-      cb(null, { stdout: JSON.stringify(jsonData), stderr: '' });
-    }
-    return undefined as never;
-  });
+/** Answer the macOS helper's ui query with this tree */
+function mockMacTree(tree: unknown) {
+  mockQuery.mockResolvedValue(JSON.stringify(tree));
 }
 
-function mockExecError(message: string) {
-  mockExecFile.mockImplementation((...args: unknown[]) => {
-    const cb = args.find((a, i) => typeof a === 'function' && i >= 2) as
-      | ((err: Error | null) => void)
-      | undefined;
-    if (cb) {
-      cb(new Error(message));
-    }
-    return undefined as never;
-  });
+/** On-screen windows as the macOS window list reports them, frontmost first */
+function macWin(id: number, title: string, processName: string) {
+  return { id, title, processName, x: 100, y: 100, width: 600, height: 400, isFocused: processName === 'Terminal' };
 }
 
-// Sample raw tree (compatible with both macOS JXA and Windows UIA output shape)
+const MAC_WINDOWS = [
+  macWin(1142, '~/Coding/CoDriver-MCP — claude', 'Terminal'),
+  macWin(1043, 'Tab M. A. - 2.rtf', 'TextEdit'),
+  macWin(1050, 'Notizen.rtf', 'TextEdit'),
+  macWin(71, 'page.tsx — MASY', 'Visual Studio Code'),
+  macWin(72, 'notes.md — AI-Ethics', 'Code - Insiders'),
+];
+
+/** The arguments of the first ui query */
+const uiArgs = () => mockQuery.mock.calls[0]![0];
+
+/** How execFile rejects when the helper ends with this exit code and reason on stderr */
+function helperError(code: number, stderr: string) {
+  return Object.assign(new Error('Command failed: mac-helper'), { code, stderr: `${stderr}\n` });
+}
+
+// Sample raw tree (the shape of the macOS helper, Windows UIA and Linux AT-SPI output)
 const sampleTreeMacOS = [
   {
     role: 'AXWindow',
@@ -265,9 +279,11 @@ describe('AccessibilityReader', () => {
     reader = new AccessibilityReader();
   });
 
-  describe('macOS (JXA)', () => {
+  describe('macOS (Swift helper, AX)', () => {
     beforeEach(() => {
       vi.stubGlobal('process', { ...process, platform: 'darwin' });
+      // clearAllMocks keeps queued Once answers, which would leak into the next test
+      mockQuery.mockReset();
     });
 
     afterEach(() => {
@@ -275,8 +291,8 @@ describe('AccessibilityReader', () => {
     });
 
     describe('readUI', () => {
-      it('should parse JXA output into UIElement tree with refs', async () => {
-        mockExecResponse(sampleTreeMacOS);
+      it('should parse the helper output into a UIElement tree with refs', async () => {
+        mockMacTree(sampleTreeMacOS);
 
         const elements = await reader.readUI();
 
@@ -288,7 +304,7 @@ describe('AccessibilityReader', () => {
       });
 
       it('should assign unique refs to all elements (depth-first)', async () => {
-        mockExecResponse(sampleTreeMacOS);
+        mockMacTree(sampleTreeMacOS);
 
         const elements = await reader.readUI();
 
@@ -306,7 +322,7 @@ describe('AccessibilityReader', () => {
       });
 
       it('should convert AX roles to friendly names', async () => {
-        mockExecResponse(sampleTreeMacOS);
+        mockMacTree(sampleTreeMacOS);
 
         const elements = await reader.readUI();
 
@@ -317,7 +333,7 @@ describe('AccessibilityReader', () => {
       });
 
       it('should filter for interactive elements only', async () => {
-        mockExecResponse(sampleTreeMacOS);
+        mockMacTree(sampleTreeMacOS);
 
         const elements = await reader.readUI({ filter: 'interactive' });
 
@@ -336,7 +352,7 @@ describe('AccessibilityReader', () => {
       });
 
       it('should handle empty tree', async () => {
-        mockExecResponse([]);
+        mockMacTree([]);
 
         const elements = await reader.readUI();
         expect(elements).toHaveLength(0);
@@ -345,7 +361,7 @@ describe('AccessibilityReader', () => {
 
     describe('getElementByRef / getElementCenter', () => {
       it('should cache elements and return by ref', async () => {
-        mockExecResponse(sampleTreeMacOS);
+        mockMacTree(sampleTreeMacOS);
         await reader.readUI();
 
         const saveBtn = reader.getElementByRef('ref_1');
@@ -355,7 +371,7 @@ describe('AccessibilityReader', () => {
       });
 
       it('should calculate element center from bounds', async () => {
-        mockExecResponse(sampleTreeMacOS);
+        mockMacTree(sampleTreeMacOS);
         await reader.readUI();
 
         const center = reader.getElementCenter('ref_1');
@@ -365,7 +381,7 @@ describe('AccessibilityReader', () => {
       });
 
       it('should return undefined for unknown ref', async () => {
-        mockExecResponse(sampleTreeMacOS);
+        mockMacTree(sampleTreeMacOS);
         await reader.readUI();
 
         expect(reader.getElementByRef('ref_999')).toBeUndefined();
@@ -375,7 +391,7 @@ describe('AccessibilityReader', () => {
 
     describe('findElements', () => {
       it('should find elements by name', async () => {
-        mockExecResponse(sampleTreeMacOS);
+        mockMacTree(sampleTreeMacOS);
         const elements = await reader.readUI();
 
         const matches = reader.findElements(elements, 'Save');
@@ -384,7 +400,7 @@ describe('AccessibilityReader', () => {
       });
 
       it('should find elements by role', async () => {
-        mockExecResponse(sampleTreeMacOS);
+        mockMacTree(sampleTreeMacOS);
         const elements = await reader.readUI();
 
         const matches = reader.findElements(elements, 'button');
@@ -392,7 +408,7 @@ describe('AccessibilityReader', () => {
       });
 
       it('should find elements by value', async () => {
-        mockExecResponse(sampleTreeMacOS);
+        mockMacTree(sampleTreeMacOS);
         const elements = await reader.readUI();
 
         const matches = reader.findElements(elements, 'hello');
@@ -401,7 +417,7 @@ describe('AccessibilityReader', () => {
       });
 
       it('should be case-insensitive', async () => {
-        mockExecResponse(sampleTreeMacOS);
+        mockMacTree(sampleTreeMacOS);
         const elements = await reader.readUI();
 
         const matches = reader.findElements(elements, 'SAVE');
@@ -409,7 +425,7 @@ describe('AccessibilityReader', () => {
       });
 
       it('should return empty array for no matches', async () => {
-        mockExecResponse(sampleTreeMacOS);
+        mockMacTree(sampleTreeMacOS);
         const elements = await reader.readUI();
 
         const matches = reader.findElements(elements, 'nonexistent');
@@ -419,7 +435,7 @@ describe('AccessibilityReader', () => {
 
     describe('formatTree', () => {
       it('should format tree as indented text', async () => {
-        mockExecResponse(sampleTreeMacOS);
+        mockMacTree(sampleTreeMacOS);
         const elements = await reader.readUI();
 
         const output = reader.formatTree(elements);
@@ -431,11 +447,121 @@ describe('AccessibilityReader', () => {
       });
     });
 
+    describe('choosing the window', () => {
+      beforeEach(() => {
+        mockMacTree([]);
+        mockListWindows.mockResolvedValue(MAC_WINDOWS);
+      });
+
+      it('should read the focused window without a title, without listing windows', async () => {
+        await reader.readUI();
+
+        expect(uiArgs()).toEqual(['ui', '10']);
+        expect(mockListWindows).not.toHaveBeenCalled();
+      });
+
+      it('should pass the depth on', async () => {
+        await reader.readUI({ depth: 3 });
+
+        expect(uiArgs()).toEqual(['ui', '3']);
+      });
+
+      it('should give the helper time and room for a large tree', async () => {
+        await reader.readUI();
+
+        expect(mockQuery.mock.calls[0]![1]).toEqual(
+          expect.objectContaining({ timeoutMs: expect.any(Number), maxBuffer: 10 * 1024 * 1024 })
+        );
+      });
+
+      it('should let the helper find an app by name first, without the window list', async () => {
+        // Apps are found without Screen Recording, also with minimized or hidden windows
+        await reader.readUI({ windowTitle: 'TextEdit' });
+
+        expect(uiArgs()).toEqual(['ui', '10', 'app', 'TextEdit']);
+        expect(mockQuery).toHaveBeenCalledTimes(1);
+        expect(mockListWindows).not.toHaveBeenCalled();
+      });
+
+      it('should pass on the helper\'s refusal of a name that several apps share', async () => {
+        mockQuery.mockRejectedValue(helperError(1, 'App name "Cod" matches 2 apps: "Code", "Code - Insiders".'));
+
+        await expect(reader.readUI({ windowTitle: 'Cod' })).rejects.toThrow('App name "Cod" matches 2 apps');
+        expect(mockListWindows).not.toHaveBeenCalled();
+      });
+
+      it('should read a window by its title where no app has that name', async () => {
+        mockQuery.mockRejectedValueOnce(helperError(4, 'no app named "Notizen"'));
+
+        await reader.readUI({ windowTitle: 'Notizen' });
+
+        expect(mockQuery.mock.calls.map(([args]) => args)).toEqual([
+          ['ui', '10', 'app', 'Notizen'],
+          ['ui', '10', '1050'],
+        ]);
+      });
+
+      it('should refuse a title that matches differently titled windows', async () => {
+        mockQuery.mockRejectedValueOnce(helperError(4, 'no app named ".rtf"'));
+
+        await expect(reader.readUI({ windowTitle: '.rtf' })).rejects.toThrow('matches 2 windows');
+        expect(mockQuery).toHaveBeenCalledTimes(1);
+      });
+
+      it('should say so when neither an app nor a window matches', async () => {
+        mockQuery.mockRejectedValueOnce(helperError(4, 'no app named "Excel"'));
+
+        await expect(reader.readUI({ windowTitle: 'Excel' })).rejects.toThrow('No app or window matching "Excel"');
+        expect(mockQuery).toHaveBeenCalledTimes(1);
+      });
+
+      it('should point to Screen Recording when the window list is empty', async () => {
+        mockQuery.mockRejectedValueOnce(helperError(4, 'no app named "Notizen"'));
+        mockListWindows.mockResolvedValue([]);
+
+        await expect(reader.readUI({ windowTitle: 'Notizen' })).rejects.toThrow('Screen Recording');
+      });
+
+      it('should note the choice among identically titled windows, and forget it on the next read', async () => {
+        mockQuery.mockRejectedValueOnce(helperError(4, 'no app named "Unbenannt"'));
+        mockListWindows.mockResolvedValue([macWin(2001, 'Unbenannt', 'TextEdit'), macWin(2002, 'Unbenannt', 'TextEdit')]);
+
+        await reader.readUI({ windowTitle: 'Unbenannt' });
+
+        expect(mockQuery.mock.calls[1]![0]).toEqual(['ui', '10', '2001']);
+        expect(reader.lastNote).toContain('2 windows are titled exactly "Unbenannt"');
+
+        await reader.readUI();
+        expect(reader.lastNote).toBeUndefined();
+      });
+
+      it('should never run osascript', async () => {
+        mockQuery.mockRejectedValueOnce(helperError(4, 'no app named "Notizen"'));
+        await reader.readUI({ windowTitle: 'Notizen' });
+        await reader.readUI();
+
+        expect(mockExecFile).not.toHaveBeenCalled();
+      });
+    });
+
     describe('error handling', () => {
       it('should throw with accessibility permissions hint', async () => {
-        mockExecError('not allowed assistive access');
+        mockQuery.mockRejectedValue(
+          Object.assign(new Error('Command failed: mac-helper ui 10'), { code: 3, stderr: 'accessibility permission not granted\n' })
+        );
 
-        await expect(reader.readUI()).rejects.toThrow('Accessibility permissions');
+        await expect(reader.readUI()).rejects.toThrow('Accessibility permissions not granted');
+      });
+
+      it('should pass on the reason the helper gives', async () => {
+        mockListWindows.mockResolvedValue(MAC_WINDOWS);
+        mockQuery
+          .mockRejectedValueOnce(helperError(4, 'no app named "Notizen"'))
+          .mockRejectedValue(helperError(1, 'window 1050 of TextEdit is not in its accessibility tree'));
+
+        await expect(reader.readUI({ windowTitle: 'Notizen' })).rejects.toThrow(
+          'Failed to read accessibility tree: window 1050 of TextEdit is not in its accessibility tree'
+        );
       });
     });
   });

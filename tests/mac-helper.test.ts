@@ -91,12 +91,12 @@ function fakeHelpers(): FakeHelper[] {
 /** execFile: swiftc compiles (or fails), the compiled helper answers one-shot queries */
 function execResults({ compile = null, query = { stdout: '' } }: {
   compile?: Error | null;
-  query?: { stdout?: string; error?: Error };
+  query?: { stdout?: string; stderr?: string; error?: Error };
 } = {}) {
   mockExecFile.mockImplementation(((command: string, ...rest: unknown[]) => {
     const callback = rest.at(-1) as (err: Error | null, result?: unknown) => void;
     if (command === 'swiftc') callback(compile, { stdout: '', stderr: compile ? 'error: boom' : '' });
-    else callback(query.error ?? null, { stdout: query.stdout ?? '', stderr: '' });
+    else callback(query.error ?? null, { stdout: query.stdout ?? '', stderr: query.stderr ?? '' });
   }) as never);
 }
 
@@ -447,6 +447,34 @@ describe('MacHelper', () => {
 
       const run = mockExecFile.mock.calls.find((call) => call[0] !== 'swiftc')!;
       expect(run[1]).toEqual(['activate', 'Mail — Posteingang "neu"\nzwei Zeilen']);
+    });
+
+    it('should allow 10 s and the default output size unless asked for more', async () => {
+      execResults({ query: { stdout: '[]' } });
+
+      await new MacHelper().query(['windows']);
+
+      const run = mockExecFile.mock.calls.find((call) => call[0] !== 'swiftc')!;
+      expect(run[2]).toEqual({ timeout: 10_000 });
+    });
+
+    it('should give a query more time and room for its output when asked', async () => {
+      execResults({ query: { stdout: '[]' } });
+
+      await new MacHelper().query(['ui', '10'], { timeoutMs: 30_000, maxBuffer: 10 * 1024 * 1024 });
+
+      const run = mockExecFile.mock.calls.find((call) => call[0] !== 'swiftc')!;
+      expect(run[2]).toEqual({ timeout: 30_000, maxBuffer: 10 * 1024 * 1024 });
+    });
+
+    it('should pass notes the helper prints on stderr on to the server log', async () => {
+      const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+      execResults({ query: { stdout: '[]', stderr: 'mac_helper: tree truncated after 2000 elements\n' } });
+
+      await new MacHelper().query(['ui', '10']);
+
+      expect(log).toHaveBeenCalledWith('mac_helper: tree truncated after 2000 elements');
+      log.mockRestore();
     });
 
     it('should look for the binary again when it has disappeared', async () => {

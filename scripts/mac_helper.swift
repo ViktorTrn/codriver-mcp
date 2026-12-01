@@ -15,6 +15,10 @@
 //
 //   windows            the on-screen windows as JSON
 //   activate <name>    activates the first regular app whose name contains <name>: "focused" or "not found"
+//   ui <depth> [<id> | app <name>]
+//                      the accessibility tree of the focused window, of the window with that
+//                      CGWindowID, or of an app's window, as JSON; exit code 3 without the
+//                      Accessibility permission, 4 when no app has that name
 //   selftest           checks the logic that needs no screen (run by CI): "ok" or the failures
 //
 // Queries need a fresh process: AppKit refreshes the frontmost and running apps only on turns of
@@ -23,6 +27,7 @@
 // swift -e snippets, except the middle click, which posted left-button types there.
 
 import AppKit
+import ApplicationServices
 import CoreGraphics
 import Foundation
 
@@ -197,6 +202,301 @@ func activate(_ searchTerm: String) -> String {
     return "not found"
 }
 
+// MARK: - Accessibility tree
+
+/// Limits of one tree, the same as those of the Linux helper (scripts/atspi_tree.py)
+let maxTreeElements = 2000
+let maxChildrenPerElement = 500
+let maxTextLength = 2000
+/// Reading stops here and returns what it has; mac-helper.ts gives the query 30 s
+let treeReadSeconds: TimeInterval = 20
+
+/// One element in the shape accessibility.ts reads (RawUIElement); missing attributes are left out
+struct TreeElement: Encodable {
+    let role: String?
+    let title: String?
+    let description: String?
+    let value: String?
+    let enabled: Bool?
+    let position: [Double]?
+    let size: [Double]?
+    var children: [TreeElement]
+}
+
+/// Asked for in one call per element; osascript asked for each attribute with its own Apple Event
+let treeAttributes = [
+    kAXRoleAttribute, kAXTitleAttribute, kAXDescriptionAttribute, kAXValueAttribute,
+    kAXEnabledAttribute, kAXPositionAttribute, kAXSizeAttribute, kAXChildrenAttribute,
+] as CFArray
+
+final class TreeBudget {
+    var left = maxTreeElements
+    var truncated = false
+    let deadline = Date().addingTimeInterval(treeReadSeconds)
+}
+
+func attribute(_ element: AXUIElement, _ name: String) -> AnyObject? {
+    var value: AnyObject?
+    guard AXUIElementCopyAttributeValue(element, name as CFString, &value) == .success else { return nil }
+    return value
+}
+
+/// The values of treeAttributes, in that order; nil where the element lacks one
+func treeValues(_ element: AXUIElement) -> [AnyObject?] {
+    let none = [AnyObject?](repeating: nil, count: CFArrayGetCount(treeAttributes))
+    var values: CFArray?
+    guard AXUIElementCopyMultipleAttributeValues(element, treeAttributes, [], &values) == .success,
+          let array = values as? [AnyObject], array.count == none.count else {
+        return none
+    }
+    return array.map { value in
+        // A missing attribute comes back as an AXValue that holds its error
+        if CFGetTypeID(value) == AXValueGetTypeID(), AXValueGetType(value as! AXValue) == .axError { return nil }
+        return value
+    }
+}
+
+func limited(_ text: String) -> String {
+    text.count > maxTextLength ? String(text.prefix(maxTextLength)) : text
+}
+
+func nonEmptyText(_ value: AnyObject?) -> String? {
+    guard let text = value as? String, !text.isEmpty else { return nil }
+    return limited(text)
+}
+
+/// A value as text: strings as they are, numbers (a checkbox's 0 or 1 too) as digits, others left out
+func valueText(_ value: AnyObject?) -> String? {
+    if let text = value as? String { return limited(text) }
+    if let number = value as? NSNumber { return number.stringValue }
+    return nil
+}
+
+func pointValue(_ value: AnyObject?) -> CGPoint? {
+    guard let value, CFGetTypeID(value) == AXValueGetTypeID() else { return nil }
+    var point = CGPoint.zero
+    return AXValueGetValue(value as! AXValue, .cgPoint, &point) ? point : nil
+}
+
+func sizeValue(_ value: AnyObject?) -> CGSize? {
+    guard let value, CFGetTypeID(value) == AXValueGetTypeID() else { return nil }
+    var size = CGSize.zero
+    return AXValueGetValue(value as! AXValue, .cgSize, &size) ? size : nil
+}
+
+func readElement(_ element: AXUIElement, depth: Int, maxDepth: Int, budget: TreeBudget) -> TreeElement? {
+    if budget.left <= 0 || Date() > budget.deadline {
+        budget.truncated = true
+        return nil
+    }
+    budget.left -= 1
+    let values = treeValues(element)
+    var entry = TreeElement(
+        role: nonEmptyText(values[0]),
+        title: nonEmptyText(values[1]),
+        description: nonEmptyText(values[2]),
+        value: valueText(values[3]),
+        enabled: (values[4] as? NSNumber)?.boolValue,
+        position: pointValue(values[5]).map { [Double($0.x), Double($0.y)] },
+        size: sizeValue(values[6]).map { [Double($0.width), Double($0.height)] },
+        children: []
+    )
+    if depth < maxDepth, let children = values[7] as? [AXUIElement] {
+        if children.count > maxChildrenPerElement { budget.truncated = true }
+        for child in children.prefix(maxChildrenPerElement) {
+            if let read = readElement(child, depth: depth + 1, maxDepth: maxDepth, budget: budget) {
+                entry.children.append(read)
+            }
+        }
+    }
+    return entry
+}
+
+/// The focused window of the app that has the keyboard focus, else its main or first window
+func focusedWindow() -> AXUIElement? {
+    var app: AXUIElement?
+    if let focused = attribute(AXUIElementCreateSystemWide(), kAXFocusedApplicationAttribute),
+       CFGetTypeID(focused) == AXUIElementGetTypeID() {
+        app = (focused as! AXUIElement)
+    } else if let front = NSWorkspace.shared.frontmostApplication {
+        app = AXUIElementCreateApplication(front.processIdentifier)
+    }
+    guard let app else { return nil }
+    for name in [kAXFocusedWindowAttribute, kAXMainWindowAttribute] {
+        if let window = attribute(app, name), CFGetTypeID(window) == AXUIElementGetTypeID() {
+            return (window as! AXUIElement)
+        }
+    }
+    return (attribute(app, kAXWindowsAttribute) as? [AXUIElement])?.first
+}
+
+struct WindowCandidate {
+    let title: String
+    let frame: CGRect
+}
+
+/// Index of the accessibility window that is the CoreGraphics window with this title and frame:
+/// title and frame first, then the title if only one window has it, then the frame if only one
+/// window has it (a maximized window shares its frame with others). The public Accessibility API
+/// has no window IDs to compare.
+func matchWindow(_ candidates: [WindowCandidate], title: String, frame: CGRect) -> Int? {
+    func near(_ other: CGRect) -> Bool {
+        abs(other.minX - frame.minX) <= 1 && abs(other.minY - frame.minY) <= 1
+            && abs(other.width - frame.width) <= 1 && abs(other.height - frame.height) <= 1
+    }
+    if let index = candidates.firstIndex(where: { $0.title == title && near($0.frame) }) { return index }
+    let titled = candidates.indices.filter { candidates[$0].title == title }
+    if titled.count == 1 { return titled[0] }
+    let placed = candidates.indices.filter { near(candidates[$0].frame) }
+    return placed.count == 1 ? placed[0] : nil
+}
+
+/// The accessibility window behind a CoreGraphics window ID, as the window list reports it
+func window(withId id: CGWindowID) throws -> AXUIElement {
+    guard let info = (CGWindowListCopyWindowInfo([.optionIncludingWindow], id) as? [[String: Any]])?.first,
+          let pid = info[kCGWindowOwnerPID as String] as? Int else {
+        throw CommandError(reason: "window \(id) no longer exists")
+    }
+    let owner = info[kCGWindowOwnerName as String] as? String ?? "process \(pid)"
+    let title = info[kCGWindowName as String] as? String ?? ""
+    let bounds = (info[kCGWindowBounds as String] as? NSDictionary)
+        .flatMap { CGRect(dictionaryRepresentation: $0 as CFDictionary) } ?? .zero
+
+    var listed: AnyObject?
+    let listError = AXUIElementCopyAttributeValue(AXUIElementCreateApplication(pid_t(pid)), kAXWindowsAttribute as CFString, &listed)
+    let windows = listed as? [AXUIElement] ?? []
+    let candidates = windows.map { window in
+        WindowCandidate(
+            title: attribute(window, kAXTitleAttribute) as? String ?? "",
+            frame: CGRect(
+                origin: pointValue(attribute(window, kAXPositionAttribute)) ?? .zero,
+                size: sizeValue(attribute(window, kAXSizeAttribute)) ?? .zero
+            )
+        )
+    }
+    guard let index = matchWindow(candidates, title: title, frame: bounds) else {
+        let found = listError == .success ? "\(windows.count) windows there" : "AX error \(listError.rawValue)"
+        throw CommandError(reason: "window \"\(title)\" of \(owner) is not in its accessibility tree (\(found))")
+    }
+    return windows[index]
+}
+
+/// What a name means among running apps
+enum AppMatch: Equatable {
+    case found(Int)
+    case none
+    case several([String])
+}
+
+/// The app a name means: exactly that name (ignoring case), else the one app whose name contains
+/// it. Several instances of one app count as one; several different apps are refused.
+func matchApp(_ names: [String], _ name: String) -> AppMatch {
+    let needle = name.lowercased()
+    if let index = names.firstIndex(where: { $0.lowercased() == needle }) { return .found(index) }
+    let containing = names.indices.filter { names[$0].lowercased().contains(needle) }
+    guard let first = containing.first else { return .none }
+    var distinct: [String] = []
+    for index in containing where !distinct.contains(names[index]) { distinct.append(names[index]) }
+    return distinct.count == 1 ? .found(first) : .several(distinct)
+}
+
+/// A running app's focused window, else its main or first one; minimized and hidden windows count.
+/// Regular apps first: accessory ones, such as an app's "Web Content" or "Networking" helpers,
+/// only when no regular app matches, so they neither crowd an error nor win over a real app.
+/// Exit code 4 when no app has the name, so the caller can try it as a window title.
+func appWindow(named name: String) throws -> AXUIElement {
+    let running = NSWorkspace.shared.runningApplications
+    var apps = running.filter { $0.activationPolicy == .regular }
+    var names = apps.map { $0.localizedName ?? "" }
+    if matchApp(names, name) == .none {
+        apps = running.filter { $0.activationPolicy == .accessory }
+        names = apps.map { $0.localizedName ?? "" }
+    }
+    switch matchApp(names, name) {
+    case .none:
+        fail("no running app named \"\(name)\"", code: 4)
+    case .several(let found):
+        throw CommandError(reason: "App name \"\(name)\" matches \(found.count) apps: "
+            + found.map { "\"\($0)\"" }.joined(separator: ", ") + ". Pass the whole app name or a window title.")
+    case .found(let index):
+        let app = AXUIElementCreateApplication(apps[index].processIdentifier)
+        for attributeName in [kAXFocusedWindowAttribute, kAXMainWindowAttribute] {
+            if let window = attribute(app, attributeName), CFGetTypeID(window) == AXUIElementGetTypeID() {
+                return (window as! AXUIElement)
+            }
+        }
+        if let first = (attribute(app, kAXWindowsAttribute) as? [AXUIElement])?.first { return first }
+        throw CommandError(reason: "\(names[index]) has no window")
+    }
+}
+
+/// Which window `ui` reads
+enum TreeTarget {
+    case focused
+    case window(CGWindowID)
+    case app(String)
+}
+
+/// The tree of one window as a JSON array
+func uiTreeJSON(depth: Int, target: TreeTarget) throws -> String {
+    // Finding the window keeps the default timeout of 6 s per request: the first requests to an app
+    // took up to about 2 s once, and with the tree's 2 s below the window list came back empty
+    let root: AXUIElement?
+    switch target {
+    case .focused: root = focusedWindow()
+    case .window(let id): root = try window(withId: id)
+    case .app(let name): root = try appWindow(named: name)
+    }
+    guard let root else { return "[]" }
+    // A window that cannot be read at all is an error, not a tree of one empty element
+    var probe: CFArray?
+    let rootError = AXUIElementCopyMultipleAttributeValues(root, treeAttributes, [], &probe)
+    guard rootError == .success else {
+        throw CommandError(reason: "the window cannot be read (AX error \(rootError.rawValue))")
+    }
+    // Then a hung app must not stall the read for 6 s per element
+    _ = AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 2)
+
+    let budget = TreeBudget()
+    let tree = readElement(root, depth: 0, maxDepth: depth, budget: budget)
+    if budget.truncated {
+        FileHandle.standardError.write(Data("mac_helper: tree truncated, not all elements are included\n".utf8))
+    }
+    let data = try JSONEncoder().encode(tree.map { [$0] } ?? [])
+    return String(decoding: data, as: UTF8.self)
+}
+
+/// Print the reason on stderr and end with this exit code
+func fail(_ reason: String, code: Int32) -> Never {
+    FileHandle.standardError.write(Data("\(reason)\n".utf8))
+    exit(code)
+}
+
+/// `ui <depth> [<windowId> | app <name>]`
+func runTreeQuery(_ arguments: [String]) -> Never {
+    guard let depth = Int(arguments[1]), (1...50).contains(depth) else {
+        fail("depth must be a whole number from 1 to 50", code: 2)
+    }
+    var target = TreeTarget.focused
+    if arguments.count == 3 {
+        guard let id = CGWindowID(arguments[2]) else { fail("window ID must be a number", code: 2) }
+        target = .window(id)
+    } else if arguments.count == 4 {
+        guard arguments[2] == "app", !arguments[3].isEmpty else { fail("expected app <name>", code: 2) }
+        target = .app(arguments[3])
+    }
+    // Without the permission every request fails without saying why
+    guard AXIsProcessTrusted() else { fail("accessibility permission not granted", code: 3) }
+    do {
+        print(try uiTreeJSON(depth: depth, target: target))
+        exit(0)
+    } catch let error as CommandError {
+        fail(error.reason, code: 1)
+    } catch {
+        fail("\(error)", code: 1)
+    }
+}
+
 /// Checks of the parts that need no screen, run by CI: `mac_helper selftest` prints "ok" or the failures
 func selftest() -> [String] {
     var failures: [String] = []
@@ -216,6 +516,40 @@ func selftest() -> [String] {
     if buttonEvents("thumb") != nil {
         failures.append("unknown button thumb is accepted")
     }
+
+    // Which accessibility window is the CoreGraphics window with this title and frame
+    let left = CGRect(x: 0, y: 39, width: 900, height: 1000)
+    let right = CGRect(x: 900, y: 39, width: 900, height: 1000)
+    func expectMatch(_ what: String, _ candidates: [WindowCandidate], _ title: String, _ frame: CGRect, _ expected: Int?) {
+        let found = matchWindow(candidates, title: title, frame: frame)
+        if found != expected {
+            failures.append("window match \(what): got \(found.map(String.init) ?? "none"), expected \(expected.map(String.init) ?? "none")")
+        }
+    }
+    let twins = [WindowCandidate(title: "Unbenannt", frame: left), WindowCandidate(title: "Unbenannt", frame: right)]
+    expectMatch("identical titles, told apart by frame", twins, "Unbenannt", right, 1)
+    expectMatch("identical titles, frame matching none", twins, "Unbenannt", .zero, nil)
+    expectMatch("moved since the window list", [WindowCandidate(title: "Notizen", frame: left)], "Notizen",
+                right.offsetBy(dx: 5, dy: 5), 0)
+    expectMatch("title changed, frame unique", [WindowCandidate(title: "Notizen - Bearbeitet", frame: left),
+                                                WindowCandidate(title: "Bericht", frame: right)], "Notizen", left, 0)
+    let maximized = [WindowCandidate(title: "a.md", frame: left), WindowCandidate(title: "b.md", frame: left)]
+    expectMatch("shared frame, other title", maximized, "c.md", left, nil)
+    expectMatch("shared frame, matching title", maximized, "b.md", left, 1)
+    expectMatch("within a point of the frame", [WindowCandidate(title: "x", frame: left)], "x",
+                left.offsetBy(dx: 0.5, dy: -0.5), 0)
+
+    // Which running app a name means (VS Code runs as "Code", next to "Code - Insiders")
+    func expectApp(_ what: String, _ names: [String], _ name: String, _ expected: AppMatch) {
+        let found = matchApp(names, name)
+        if found != expected { failures.append("app match \(what): got \(found), expected \(expected)") }
+    }
+    let apps = ["Code", "Code - Insiders", "TextEdit"]
+    expectApp("exact name before a longer one", apps, "code", .found(0))
+    expectApp("part of two names", apps, "Cod", .several(["Code", "Code - Insiders"]))
+    expectApp("part of one name", apps, "insiders", .found(1))
+    expectApp("no such app", apps, "Excel", .none)
+    expectApp("two instances of one app", ["Code", "Code", "TextEdit"], "Cod", .found(0))
     return failures
 }
 
@@ -256,12 +590,14 @@ if let query = arguments.first {
         print(windowListJSON())
     case ("activate", 2):
         print(activate(arguments[1]))
+    case ("ui", 2), ("ui", 3), ("ui", 4):
+        runTreeQuery(arguments)
     case ("selftest", 1):
         let failures = selftest()
         print(failures.isEmpty ? "ok" : failures.joined(separator: "\n"))
         exit(failures.isEmpty ? 0 : 1)
     default:
-        FileHandle.standardError.write(Data("usage: mac_helper [windows | activate <name> | selftest]\n".utf8))
+        FileHandle.standardError.write(Data("usage: mac_helper [windows | activate <name> | ui <depth> [<windowId> | app <name>] | selftest]\n".utf8))
         exit(2)
     }
     exit(0)
