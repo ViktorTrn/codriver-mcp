@@ -231,10 +231,18 @@ titles remain, the call fails and names them instead of capturing one of them at
 with identical titles (two terminals, two untitled documents) cannot be told apart by title: the
 focused one is taken, or else the first in the window list, and the result says so and where the
 others are. The text next to the image names the window and says how image pixels convert into the
-coordinates `desktop_click` expects; on a Retina display two pixels make one point.
+coordinates `desktop_click` expects.
 
-On macOS the window is taken by its window ID, so windows on top of it do not show. On Windows and
-Linux it is cut out of its monitor, so a window covering it shows; focus it first with `desktop_windows`.
+Without `scale` a window comes at one pixel per desktop unit, which is half the pixels of a Retina
+display, and at most 1568 pixels on its long edge. Claude models before Opus 4.7 resize larger images
+before they see them (later ones above 2576 pixels), and the conversion holds only for the image as
+delivered. For most windows an image pixel then simply adds onto the window's position. Pass
+`scale: 1` to get every captured pixel.
+
+On macOS the window is taken by its window ID, so windows on top of it do not show. A click still
+reaches whatever lies on top, so the result then names the windows in front that overlap it; bring
+the window to the front with `desktop_windows` before clicking into it. On Windows and Linux it is
+cut out of its monitor, so a window covering it shows; focus it first with `desktop_windows`.
 
 ## Key Combinations
 

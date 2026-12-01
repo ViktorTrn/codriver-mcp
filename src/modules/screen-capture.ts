@@ -18,10 +18,17 @@ import { tmpdir } from 'node:os';
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { windowManager } from './window-manager.js';
-import { pickWindow, windowsTitled } from './window-match.js';
+import { coverNote, pickWindow, windowsTitled } from './window-match.js';
 import { winHelper } from './win-helper.js';
 import { assertX11 } from './linux.js';
 import type { ScreenshotOptions, ScreenshotResult, DisplayInfo, Region, Coordinate, WindowInfo } from '../types/index.js';
+
+/**
+ * Longest edge of a window screenshot without an explicit scale. Claude models before Opus 4.7
+ * resize larger images (later ones at 2576), and the click conversion holds only for the image
+ * as delivered.
+ */
+const MAX_WINDOW_EDGE = 1568;
 
 /** A 4K PNG takes about 0.2 s in the helper; leave room for a slow disk or antivirus scan */
 const CAPTURE_TIMEOUT_MS = 30_000;
@@ -201,7 +208,7 @@ export class ScreenCapture {
    * Uses screenshot-desktop for capture and sharp for processing.
    */
   async capture(options: ScreenshotOptions = {}): Promise<ScreenshotResult> {
-    const { scale = 1.0, format = 'png', quality = 80, screen: screenId } = options;
+    const { format = 'png', quality = 80, screen: screenId } = options;
     // An empty title would match every window; it means no title
     const windowTitle = options.windowTitle?.trim() ? options.windowTitle : undefined;
     let region = options.region;
@@ -267,7 +274,10 @@ export class ScreenCapture {
       }
     } else if (windowTitle != null) {
       // macOS lists on-screen windows only, and screencapture takes a covered window as it is
-      ({ window, note } = pickWindow(windowsTitled(await windowManager.listWindows(), windowTitle), windowTitle, () => true));
+      const windows = await windowManager.listWindows();
+      ({ window, note } = pickWindow(windowsTitled(windows, windowTitle), windowTitle, () => true));
+      // The image hides what covers the window; a click does not
+      note = [note, coverNote(windows, window)].filter(Boolean).join('\n') || undefined;
       buffer = await captureMacWindow(window);
       frame = [window.x, window.y, window.width, window.height];
     } else {
@@ -295,6 +305,14 @@ export class ScreenCapture {
       image = image.extract({ left: rx, top: ry, width: rw, height: rh });
       width = rw;
       height = rh;
+    }
+
+    // A window comes at one pixel per desktop unit, so image pixels add straight onto its position,
+    // and at most MAX_WINDOW_EDGE pixels long, unless a scale was asked for
+    let scale = options.scale ?? 1.0;
+    if (options.scale === undefined && window && area && width > 0 && height > 0) {
+      const pixelsPerUnit = width / area[2];
+      scale = Math.min(1, 1 / pixelsPerUnit, MAX_WINDOW_EDGE / Math.max(width, height));
     }
 
     // Scale down if requested

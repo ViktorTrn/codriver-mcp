@@ -199,6 +199,22 @@ describe('ScreenCapture on Windows', () => {
       expect(captureCall().device).toBe('\\\\.\\DISPLAY2');
     });
 
+    it('should keep a maximized 4K window within 1568 pixels and leave smaller ones as they are', async () => {
+      mockHelper();
+      mockListWindows.mockResolvedValue([win('Maximized', 0, 0, 3840, 2160)]);
+      mockSharpInstance.metadata.mockResolvedValueOnce({ width: 3840, height: 2160 });
+
+      const result = await capture.capture({ windowTitle: 'Maximized' });
+
+      expect(mockSharpInstance.resize).toHaveBeenCalledWith(1568, 882);
+      expect(result.area).toEqual([0, 0, 3840, 2160]);
+
+      mockSharpInstance.resize.mockClear();
+      mockListWindows.mockResolvedValue([win('Labelwin', 3840, 731, 321, 556)]);
+      await capture.capture({ windowTitle: 'Labelwin' });
+      expect(mockSharpInstance.resize).not.toHaveBeenCalled();
+    });
+
     it('should take the first of two identically titled windows and say so', async () => {
       mockHelper();
       mockListWindows.mockResolvedValue([win('Downloads', 3840, 731, 321, 556), win('Downloads', 0, 0, 800, 600)]);

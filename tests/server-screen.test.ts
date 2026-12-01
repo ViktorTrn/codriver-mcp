@@ -114,6 +114,14 @@ describe('desktop_screenshot', () => {
     expect(text.split('\n').at(-1)).toBe('2 windows are titled exactly "Unbenannt".');
   });
 
+  it('should leave the scale to the capture when none is given, so a window can be fitted', async () => {
+    vi.mocked(screenCapture.capture).mockResolvedValue({ data: 'AAAA', mimeType: 'image/png', width: 10, height: 10 });
+
+    await screenshotText({ windowTitle: 'Notizen' });
+
+    expect(vi.mocked(screenCapture.capture).mock.calls[0]![0]!.scale).toBeUndefined();
+  });
+
   it('should keep the plain size line for a full screenshot', async () => {
     vi.mocked(screenCapture.capture).mockResolvedValue({ data: 'AAAA', mimeType: 'image/png', width: 1920, height: 1080 });
 

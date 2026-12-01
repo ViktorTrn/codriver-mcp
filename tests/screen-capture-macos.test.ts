@@ -92,11 +92,80 @@ describe('ScreenCapture on macOS', () => {
 
       const result = await capture.capture({ windowTitle: 'Tab M. A.' });
 
-      expect(result.width).toBe(1172);
-      expect(result.height).toBe(976);
       expect(result.window).toEqual({ title: 'Tab M. A. - 2.rtf', processName: 'TextEdit' });
-      // In points, as desktop_click expects; the image has two pixels per point
+      // In points, as desktop_click expects
       expect(result.area).toEqual([195, 92, 586, 488]);
+    });
+
+    describe('windows in front', () => {
+      // The window list runs front to back, as measured on 27.2
+      const finder = win(500, 'Coding', 'Finder', 798, 95, 920, 857);
+      const terminal = win(1142, '~/Coding/CoDriver-MCP — claude', 'Terminal', 0, 39, 888, 1067);
+      const settings = win(1013, 'Festplattenvollzugriff', 'Systemeinstellungen', 773, 435, 845, 625);
+
+      it('should name the windows in front that overlap it, since a click there reaches them', async () => {
+        mockListWindows.mockResolvedValue([finder, terminal, win(9, 'Weit weg', 'Notes', 2000, 0, 300, 300), settings]);
+
+        const result = await capture.capture({ windowTitle: 'Festplattenvollzugriff' });
+
+        expect(result.note).toContain('"Coding" (Finder)');
+        expect(result.note).toContain('"~/Coding/CoDriver-MCP — claude" (Terminal)');
+        expect(result.note).not.toContain('Weit weg');
+        expect(result.note).toContain('desktop_windows');
+      });
+
+      it('should say nothing about windows behind it or beside it', async () => {
+        mockListWindows.mockResolvedValue([settings, finder, terminal]);
+
+        const result = await capture.capture({ windowTitle: 'Festplattenvollzugriff' });
+
+        expect(result.note).toBeUndefined();
+      });
+    });
+
+    describe('image size', () => {
+      it('should deliver a window at one pixel per point, half its Retina pixels', async () => {
+        mockListWindows.mockResolvedValue([win(1043, 'Tab M. A. - 2.rtf')]);
+
+        const result = await capture.capture({ windowTitle: 'Tab M. A.' });
+
+        expect(mockSharpInstance.resize).toHaveBeenCalledWith(586, 488);
+        expect([result.width, result.height]).toEqual([586, 488]);
+      });
+
+      it('should keep a large window within 1568 pixels, which models see unresized', async () => {
+        // A maximized window of 1800x1066 points comes as 3600x2132 pixels
+        mockListWindows.mockResolvedValue([win(71, 'page.tsx — MASY', 'Code', 0, 39, 1800, 1066)]);
+        mockSharpInstance.metadata.mockResolvedValueOnce({ width: 3600, height: 2132 });
+
+        const result = await capture.capture({ windowTitle: 'page.tsx' });
+
+        expect(mockSharpInstance.resize).toHaveBeenCalledWith(1568, 929);
+        expect(result.area).toEqual([0, 39, 1800, 1066]);
+      });
+
+      it('should keep the Retina pixels when scale 1 is asked for explicitly', async () => {
+        mockListWindows.mockResolvedValue([win(1043, 'Tab M. A. - 2.rtf')]);
+
+        const result = await capture.capture({ windowTitle: 'Tab M. A.', scale: 1 });
+
+        expect(mockSharpInstance.resize).not.toHaveBeenCalled();
+        expect([result.width, result.height]).toEqual([1172, 976]);
+      });
+
+      it('should apply an explicit scale to the captured pixels as before', async () => {
+        mockListWindows.mockResolvedValue([win(1043, 'Tab M. A. - 2.rtf')]);
+
+        await capture.capture({ windowTitle: 'Tab M. A.', scale: 0.25 });
+
+        expect(mockSharpInstance.resize).toHaveBeenCalledWith(293, 244);
+      });
+
+      it('should leave a full screenshot at its captured size', async () => {
+        await capture.capture();
+
+        expect(mockSharpInstance.resize).not.toHaveBeenCalled();
+      });
     });
 
     it('should apply a region in image pixels and report the area it covers in points', async () => {
@@ -106,6 +175,8 @@ describe('ScreenCapture on macOS', () => {
 
       expect(mockSharpInstance.extract).toHaveBeenCalledWith({ left: 100, top: 50, width: 200, height: 100 });
       expect(result.area).toEqual([245, 117, 100, 50]);
+      // The 200x100 pixels cover 100x50 points
+      expect(mockSharpInstance.resize).toHaveBeenCalledWith(100, 50);
     });
 
     it('should remove the temporary image file', async () => {
@@ -197,7 +268,9 @@ describe('ScreenCapture on macOS', () => {
         const result = await capture.capture({ windowTitle: 'Unbenannt' });
 
         expect(mockExecFile.mock.calls[0]![1]).toContain('1044');
-        expect(result.note).toBeUndefined();
+        // The focus decided, so nothing about the twin; it does lie in front and overlap, though
+        expect(result.note).not.toContain('titled exactly');
+        expect(result.note).toContain('In front of this window');
       });
 
       it('should still refuse a partial title that matches differently titled windows', async () => {

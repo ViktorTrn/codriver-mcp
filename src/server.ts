@@ -85,7 +85,9 @@ export function createServer({ indicator }: ServerOptions = {}): McpServer {
         'Take a screenshot of the entire desktop or a specific window. ' +
         'Returns the image as base64 PNG. Use windowTitle to capture a specific window; ' +
         'the result then names the window and says how image pixels convert into desktop_click coordinates. ' +
-        'A title that matches several windows is refused with their names.',
+        'A title that matches several windows is refused with their names. ' +
+        'On macOS the image shows a window whole even where others cover it, but a click reaches the ' +
+        'window on top; the result names such windows, so bring the window to the front before clicking.',
       inputSchema: {
         windowTitle: z
           .string()
@@ -99,7 +101,11 @@ export function createServer({ indicator }: ServerOptions = {}): McpServer {
           .min(0.1)
           .max(1.0)
           .optional()
-          .describe('Scale factor 0.1-1.0 to reduce image size. Default 1.0.'),
+          .describe(
+            'Scale factor 0.1-1.0 applied to the captured pixels. Default for the desktop: 1.0. ' +
+            'Default for a window: one pixel per desktop unit (half the pixels of a Retina display) ' +
+            'and at most 1568 pixels long, a size models see without resizing; pass 1.0 for every pixel.'
+          ),
         format: z
           .enum(['png', 'jpeg'])
           .optional()
@@ -119,7 +125,8 @@ export function createServer({ indicator }: ServerOptions = {}): McpServer {
     async ({ windowTitle, scale, format, quality, screen }) => {
       const result = await screenCapture.capture({
         windowTitle,
-        scale: scale ?? 1.0,
+        // Left unset, the capture fits a window to its desktop size
+        scale,
         format: format ?? 'png',
         quality: quality ?? 80,
         screen,
