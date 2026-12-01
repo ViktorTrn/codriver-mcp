@@ -245,21 +245,6 @@ describe('ScreenCapture on Linux', () => {
     });
   });
 
-  describe('toDesktopCoordinate', () => {
-    it('should add the output origin to screen-relative coordinates', async () => {
-      await expect(capture.toDesktopCoordinate(1, [100, 200])).resolves.toEqual([2020, 200]);
-      await expect(capture.toDesktopCoordinate(0, [100, 200])).resolves.toEqual([100, 200]);
-    });
-
-    it('should reject coordinates outside the output', async () => {
-      await expect(capture.toDesktopCoordinate(0, [1920, 10])).rejects.toThrow('outside display 0');
-    });
-
-    it('should throw for an unknown display index', async () => {
-      await expect(capture.toDesktopCoordinate(3, [0, 0])).rejects.toThrow('Display 3 not found');
-    });
-  });
-
   describe('Wayland', () => {
     beforeEach(() => {
       stubLinux('wayland');

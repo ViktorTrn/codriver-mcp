@@ -1,15 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterAll } from 'vitest';
 
-// Display 2 sits left of the primary monitor at (-3840, -97), 3840x2160
 vi.mock('../src/modules/screen-capture.js', () => ({
-  screenCapture: {
-    capture: vi.fn(),
-    toDesktopCoordinate: vi.fn(async (screen: number, [x, y]: [number, number]) => {
-      if (screen !== 2) throw new Error(`Display ${screen} not found.`);
-      if (x >= 3840 || y >= 2160) throw new Error(`Coordinate (${x}, ${y}) is outside display 2 (3840x2160).`);
-      return [-3840 + x, -97 + y];
-    }),
-  },
+  screenCapture: { capture: vi.fn() },
 }));
 
 vi.mock('../src/modules/input-controller.js', () => ({
@@ -129,96 +121,41 @@ describe('desktop_screenshot', () => {
   });
 });
 
-describe('screen-relative coordinates', () => {
+describe('desktop coordinates', () => {
   beforeEach(() => {
     vi.clearAllMocks();
   });
 
-  describe('desktop_click', () => {
-    it('should convert x/y relative to the display', async () => {
-      const { text, isError } = await call('desktop_click', { x: 840, y: 1097, screen: 2 });
+  it('should take x/y as desktop coordinates without image', async () => {
+    const { text } = await call('desktop_click', { x: 840, y: 1097 });
+    await call('desktop_scroll', { x: 840, y: 1097, direction: 'down' });
+    await call('desktop_drag', { startX: 840, startY: 1097, endX: 940, endY: 1197 });
 
-      expect(isError).toBe(false);
-      expect(inputController.click).toHaveBeenCalledWith(
-        expect.objectContaining({ coordinate: [-3000, 1000] })
-      );
-      expect(text).toContain('on screen 2 = desktop (-3000, 1000)');
-    });
-
-    it('should keep desktop coordinates without screen', async () => {
-      await call('desktop_click', { x: 840, y: 1097 });
-
-      expect(inputController.click).toHaveBeenCalledWith(
-        expect.objectContaining({ coordinate: [840, 1097] })
-      );
-    });
-
-    it('should not click outside the display', async () => {
-      const { text, isError } = await call('desktop_click', { x: 3840, y: 10, screen: 2 });
-
-      expect(isError).toBe(true);
-      expect(text).toContain('outside display 2');
-      expect(inputController.click).not.toHaveBeenCalled();
-    });
-
-    it('should reject screen together with ref', async () => {
-      const { isError } = await call('desktop_click', { ref: 'ref_1', screen: 2 });
-
-      expect(isError).toBe(true);
-      expect(inputController.click).not.toHaveBeenCalled();
-    });
+    expect(inputController.click).toHaveBeenCalledWith(expect.objectContaining({ coordinate: [840, 1097] }));
+    expect(text).toContain('(840, 1097)');
+    expect(inputController.scroll).toHaveBeenCalledWith(expect.objectContaining({ coordinate: [840, 1097] }));
+    expect(inputController.drag).toHaveBeenCalledWith({ startCoordinate: [840, 1097], endCoordinate: [940, 1197] });
   });
 
-  describe('desktop_scroll', () => {
-    it('should convert x/y relative to the display', async () => {
-      const { text } = await call('desktop_scroll', { x: 840, y: 1097, direction: 'down', screen: 2 });
+  // screen made x/y relative to a display. Removed, it must not be dropped silently: the click
+  // would land at the bare x/y, on another monitor than the caller meant.
+  it('should refuse the removed screen parameter instead of acting at the bare x/y', async () => {
+    const answers = [
+      await call('desktop_click', { x: 840, y: 1097, screen: 2 }),
+      await call('desktop_scroll', { x: 840, y: 1097, direction: 'down', screen: 2 }),
+      await call('desktop_drag', { startX: 840, startY: 1097, endX: 940, endY: 1197, screen: 2 }),
+    ];
 
-      expect(inputController.scroll).toHaveBeenCalledWith(
-        expect.objectContaining({ coordinate: [-3000, 1000], direction: 'down' })
-      );
-      expect(text).toContain('on screen 2 = desktop (-3000, 1000)');
-    });
-
-    it('should not scroll on an unknown display', async () => {
-      const { isError } = await call('desktop_scroll', { x: 10, y: 10, direction: 'up', screen: 5 });
-
+    // The answer names the key and the way instead, or a caller would retry without screen and
+    // click at the bare x/y after all
+    for (const { text, isError } of answers) {
       expect(isError).toBe(true);
-      expect(inputController.scroll).not.toHaveBeenCalled();
-    });
-  });
-
-  describe('desktop_drag', () => {
-    it('should convert both endpoints relative to the display', async () => {
-      await call('desktop_drag', { startX: 840, startY: 1097, endX: 940, endY: 1197, screen: 2 });
-
-      expect(inputController.drag).toHaveBeenCalledWith({
-        startCoordinate: [-3000, 1000],
-        endCoordinate: [-2900, 1100],
-      });
-    });
-
-    it('should keep ref endpoints in desktop coordinates', async () => {
-      await call('desktop_drag', { startRef: 'ref_1', endX: 840, endY: 1097, screen: 2 });
-
-      expect(inputController.drag).toHaveBeenCalledWith({
-        startCoordinate: [500, 600],
-        endCoordinate: [-3000, 1000],
-      });
-    });
-
-    it('should not drag when an endpoint is outside the display', async () => {
-      const { isError } = await call('desktop_drag', { startX: 10, startY: 10, endX: 4000, endY: 10, screen: 2 });
-
-      expect(isError).toBe(true);
-      expect(inputController.drag).not.toHaveBeenCalled();
-    });
-
-    it('should reject screen when both endpoints are refs', async () => {
-      const { isError } = await call('desktop_drag', { startRef: 'ref_1', endRef: 'ref_2', screen: 2 });
-
-      expect(isError).toBe(true);
-      expect(inputController.drag).not.toHaveBeenCalled();
-    });
+      expect(text).toContain('Unknown parameter(s): screen.');
+      expect(text).toContain('pass its image ID as image');
+    }
+    expect(inputController.click).not.toHaveBeenCalled();
+    expect(inputController.scroll).not.toHaveBeenCalled();
+    expect(inputController.drag).not.toHaveBeenCalled();
   });
 });
 
@@ -321,21 +258,20 @@ describe('clicking by image pixels', () => {
     expect(inputController.click).toHaveBeenNthCalledWith(3, expect.objectContaining({ coordinate: [-2, 2061] }));
   });
 
-  it('should refuse image together with screen or a ref', async () => {
+  it('should refuse image where only refs are given', async () => {
     const image = await shoot(settings);
 
-    expect((await call('desktop_click', { image, screen: 2, x: 1, y: 1 })).isError).toBe(true);
     expect((await call('desktop_click', { image, ref: 'ref_1' })).isError).toBe(true);
+    expect((await call('desktop_drag', { image, startRef: 'ref_1', endRef: 'ref_2' })).isError).toBe(true);
     expect(inputController.click).not.toHaveBeenCalled();
+    expect(inputController.drag).not.toHaveBeenCalled();
   });
 
-  it('should refuse image together with screen when scrolling or dragging, and with two refs', async () => {
+  it('should keep a ref endpoint in desktop coordinates and take the other one as image pixels', async () => {
     const image = await shoot(settings);
 
-    expect((await call('desktop_scroll', { image, screen: 2, x: 1, y: 1, direction: 'down' })).isError).toBe(true);
-    expect((await call('desktop_drag', { image, screen: 2, startX: 1, startY: 1, endX: 2, endY: 2 })).isError).toBe(true);
-    expect((await call('desktop_drag', { image, startRef: 'ref_1', endRef: 'ref_2' })).isError).toBe(true);
-    expect(inputController.scroll).not.toHaveBeenCalled();
-    expect(inputController.drag).not.toHaveBeenCalled();
+    await call('desktop_drag', { image, startRef: 'ref_1', endX: 130, endY: 75 });
+
+    expect(inputController.drag).toHaveBeenCalledWith({ startCoordinate: [500, 600], endCoordinate: [903, 510] });
   });
 });

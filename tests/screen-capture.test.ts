@@ -51,7 +51,7 @@ describe('ScreenCapture', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
-    // Use the mocked screenshot-desktop path; on Windows hosts the capture would otherwise be real
+    // Use the mocked macOS path (screencapture); on Windows hosts the capture would otherwise be real
     vi.stubGlobal('process', { ...process, platform: 'darwin' });
     // Reset chainable methods
     mockSharpInstance.extract.mockReturnThis();
@@ -111,15 +111,6 @@ describe('ScreenCapture', () => {
     expect(mockSharpInstance.jpeg).toHaveBeenCalledWith({ quality: 60 });
     expect(mockSharpInstance.png).not.toHaveBeenCalled();
     expect(result.mimeType).toBe('image/jpeg');
-  });
-
-  it('should reject screen-relative coordinates where display bounds are unknown', async () => {
-    vi.stubGlobal('process', { ...process, platform: 'darwin' });
-    try {
-      await expect(capture.toDesktopCoordinate(0, [10, 10])).rejects.toThrow('only supported on Windows');
-    } finally {
-      vi.unstubAllGlobals();
-    }
   });
 
   it('should default to PNG format', async () => {

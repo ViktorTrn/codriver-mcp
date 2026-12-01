@@ -27,7 +27,7 @@ CoDriver is an MCP server that gives Claude control over any desktop application
 
 | Platform | Status | Mouse/Keyboard | Window Mgmt | Accessibility | Screenshots | OCR |
 |----------|--------|---------------|-------------|---------------|-------------|-----|
-| **macOS** | Supported | Swift/CGEvent + robotjs | Swift/CoreGraphics | Swift helper, Accessibility API | screenshot-desktop | tesseract.js |
+| **macOS** | Supported | Swift/CGEvent + robotjs | Swift/CoreGraphics | Swift helper, Accessibility API | `screencapture` | tesseract.js |
 | **Windows** | Supported | robotjs | PowerShell + Win32 P/Invoke | PowerShell + UI Automation | PowerShell + GDI | tesseract.js |
 | **Linux (X11)** | Supported | robotjs (XTest), xdotool for text | wmctrl + xdotool + xwininfo/xprop | AT-SPI via pyatspi | screenshot-desktop (ImageMagick) | tesseract.js |
 | Linux (Wayland) | Not supported | - | - | - | - | - |
@@ -243,14 +243,15 @@ The text next to a screenshot gives an image ID such as `shot_3`. Pass it as `im
 `desktop_click`, `desktop_scroll` or `desktop_drag` with x/y as pixels of that image, and CoDriver
 converts them into desktop coordinates: `desktop_click { image: "shot_3", x: 130, y: 75 }`. This
 works for windows and whole screens, on every monitor and at any scale; the last 20 screenshots are
-kept. The text also gives the conversion itself, for clicks in desktop coordinates.
+kept. The text also gives the conversion itself, for clicks in desktop coordinates. `image` replaces
+the former `screen` parameter of the input tools, which took pixels of an unscaled screenshot; a
+call that still passes `screen` is refused rather than clicking at the bare x/y.
 
 Without `scale` a window or screen comes at one pixel per desktop unit, which is half the pixels of
 a Retina display, and at most 1568 pixels on its long edge. Claude models before Opus 4.7 resize
 larger images before they see them (later ones above 2576 pixels), and pixels read off a resized
 image would not match. A 4K monitor therefore comes as 1568x882 pixels, where small text is hard
-to read; capture a window, or pass `scale: 1` to get every captured pixel. `screen` on the input
-tools still takes pixels of a screenshot taken with `scale: 1`.
+to read; capture a window, or pass `scale: 1` to get every captured pixel.
 
 On macOS the window is taken by its window ID, so windows on top of it do not show. A click still
 reaches whatever lies on top, so the result then names the windows in front that overlap it; bring
@@ -303,7 +304,7 @@ CoDriver MCP Server (Node.js/TypeScript)
   |     +-- desktop_displays     Monitor listing
   |
   +-- Modules
-        +-- ScreenCapture       screenshot-desktop (macOS, Linux) | C# helper, GDI (Windows), sharp
+        +-- ScreenCapture       screencapture (macOS) | C# helper, GDI (Windows) | screenshot-desktop (Linux), sharp
         +-- InputController     Swift/CGEvent (macOS) | robotjs (Windows, Linux) + xdotool for text (Linux)
         +-- WindowManager       Swift/CoreGraphics (macOS) | C# helper, Win32 (Windows) | wmctrl+xdotool (Linux)
         +-- AccessibilityReader Swift helper, AX API (macOS) | C# helper, UIA (Windows) | pyatspi helper (Linux)
@@ -317,7 +318,7 @@ CoDriver MCP Server (Node.js/TypeScript)
 |-----------|-------|---------|-------------|
 | Runtime | Node.js 22 or 24 LTS, TypeScript 5.7+ strict | same | same |
 | MCP SDK | @modelcontextprotocol/sdk v1.26 | same | same |
-| Screenshots | screenshot-desktop + sharp | GDI in `scripts/win_helper.cs`, compiled by PowerShell at start (no helper exe, antivirus-safe) + sharp | screenshot-desktop (ImageMagick `import`, xrandr) + sharp |
+| Screenshots | `screencapture` (system tool) + sharp | GDI in `scripts/win_helper.cs`, compiled by PowerShell at start (no helper exe, antivirus-safe) + sharp | screenshot-desktop (ImageMagick `import`, xrandr) + sharp |
 | Mouse Input | Swift/CGEvent | @jitsi/robotjs | @jitsi/robotjs (XTest) |
 | Keyboard Input | @jitsi/robotjs | same | @jitsi/robotjs for keys, `xdotool type` for text |
 | Accessibility | Accessibility API (AXUIElement) in the same Swift helper | UI Automation (System.Windows.Automation) in the same C# helper | AT-SPI via `scripts/atspi_tree.py` (pyatspi) |

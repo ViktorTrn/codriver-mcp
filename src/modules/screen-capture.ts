@@ -1,6 +1,7 @@
 /**
  * ScreenCapture Module
- * Handles desktop and window screenshots using screenshot-desktop (macOS) + sharp.
+ * Handles desktop and window screenshots: screencapture on macOS, screenshot-desktop on Linux, sharp
+ * for processing.
  * On Windows, captures with GDI in CoDriver's Windows helper instead (win-helper.ts):
  * screenshot-desktop's screenCapture bat is quarantined by antivirus software
  * (ThreatDown/Malwarebytes: RiskWare.ScreenCapture).
@@ -22,7 +23,7 @@ import { coverNote, pickWindow, windowsTitled } from './window-match.js';
 import { winHelper } from './win-helper.js';
 import { macHelper } from './mac-helper.js';
 import { assertX11 } from './linux.js';
-import type { ScreenshotOptions, ScreenshotResult, DisplayInfo, Region, Coordinate, WindowInfo } from '../types/index.js';
+import type { ScreenshotOptions, ScreenshotResult, DisplayInfo, Region, WindowInfo } from '../types/index.js';
 
 /**
  * Longest edge of a screenshot (window or screen) without an explicit scale. Claude models before
@@ -229,7 +230,7 @@ function cropToWindow({ monitor, crop }: LocatedWindow, region: Region | undefin
 export class ScreenCapture {
   /**
    * Take a screenshot of the desktop or a specific window.
-   * Uses screenshot-desktop for capture and sharp for processing.
+   * Captures with each platform's tool (see the module comment) and processes with sharp.
    */
   async capture(options: ScreenshotOptions = {}): Promise<ScreenshotResult> {
     const { format = 'png', quality = 80, screen: screenId } = options;
@@ -405,7 +406,7 @@ export class ScreenCapture {
 
   /**
    * List all available displays/monitors.
-   * On Windows and Linux the id is the index to pass as desktop_screenshot's screen parameter.
+   * The id is the index to pass as desktop_screenshot's screen parameter, on every platform.
    */
   async listDisplays(): Promise<DisplayInfo[]> {
     // On macOS in points, indexed as desktop_screenshot's screen counts them
@@ -418,28 +419,6 @@ export class ScreenCapture {
       width: m.width,
       height: m.height,
     }));
-  }
-
-  /**
-   * Convert a coordinate relative to a display (as in a full-size desktop_screenshot of that
-   * screen) into virtual desktop coordinates for input injection.
-   * Rejects points outside the display so a wrong guess never lands on a neighbouring monitor.
-   */
-  async toDesktopCoordinate(screenId: number, [x, y]: Coordinate): Promise<Coordinate> {
-    const monitors = await listMonitors();
-    if (!monitors) {
-      throw new Error('Screen-relative coordinates are only supported on Windows and Linux.');
-    }
-    const monitor = monitors[screenId];
-    if (!monitor) {
-      throw new Error(`Display ${screenId} not found. Use desktop_displays to list available monitors.`);
-    }
-    if (x < 0 || y < 0 || x >= monitor.width || y >= monitor.height) {
-      throw new Error(
-        `Coordinate (${x}, ${y}) is outside display ${screenId} (${monitor.width}x${monitor.height}).`
-      );
-    }
-    return [monitor.x + x, monitor.y + y];
   }
 
   /**
