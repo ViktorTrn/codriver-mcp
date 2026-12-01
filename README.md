@@ -177,6 +177,9 @@ Remote Claude Code configuration:
 "Take a screenshot of my desktop"
 -> desktop_screenshot
 
+"Show me the TextEdit document Notizen"
+-> desktop_screenshot { windowTitle: "Notizen" }
+
 "Read the UI tree of the frontmost app"
 -> desktop_read_ui
 
@@ -211,6 +214,19 @@ The recommended workflow mirrors Chrome's accessibility approach:
 3. **Interact by ref** - `desktop_click { ref: "ref_1" }` or `desktop_type { ref: "ref_3", text: "..." }`
 
 This is more reliable than coordinate-based clicking since elements are identified semantically.
+
+## Window Screenshots
+
+`desktop_screenshot` with `windowTitle` captures a single window. A window whose whole title
+matches wins over windows whose titles merely contain the text. If several windows with different
+titles remain, the call fails and names them instead of capturing one of them at random. Windows
+with identical titles (two terminals, two untitled documents) cannot be told apart by title: the
+focused one is taken, or else the first in the window list, and the result says so and where the
+others are. The text next to the image names the window and says how image pixels convert into the
+coordinates `desktop_click` expects; on a Retina display two pixels make one point.
+
+On macOS the window is taken by its window ID, so windows on top of it do not show. On Windows and
+Linux it is cut out of its monitor, so a window covering it shows; focus it first with `desktop_windows`.
 
 ## Key Combinations
 

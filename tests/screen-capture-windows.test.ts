@@ -155,6 +155,59 @@ describe('ScreenCapture on Windows', () => {
       expect(mockSharpInstance.extract).toHaveBeenCalledWith({ left: 0, top: 0, width: 321, height: 556 });
       expect(result.width).toBe(321);
       expect(result.height).toBe(556);
+      expect(result.window).toEqual({ title: 'Labelwin (IBT Ingenierbüro Trncik)', processName: 'labelwin' });
+      // Desktop coordinates, as desktop_click expects
+      expect(result.area).toEqual([3840, 731, 321, 556]);
+    });
+
+    it('should report the desktop area of a region inside the window', async () => {
+      mockHelper();
+      mockListWindows.mockResolvedValue([win('Fällige Tätigkeiten', -3840, 959, 1920, 1056)]);
+
+      const result = await capture.capture({ windowTitle: 'Fällige', region: [10, 20, 300, 200] });
+
+      expect(mockSharpInstance.extract).toHaveBeenCalledWith({ left: 10, top: 1076, width: 300, height: 200 });
+      expect(result.area).toEqual([-3830, 979, 300, 200]);
+    });
+
+    it('should refuse a title that matches several visible windows', async () => {
+      mockHelper();
+      mockListWindows.mockResolvedValue([win('Mappe1 - Excel', 0, 0, 800, 600), win('Mappe2 - Excel', 100, 100, 800, 600)]);
+
+      await expect(capture.capture({ windowTitle: 'Excel' })).rejects.toThrow('matches 2 windows');
+      expect(mockRequest.mock.calls.every(([command]) => command === 'monitors')).toBe(true);
+    });
+
+    it('should prefer the window whose whole title matches', async () => {
+      mockHelper();
+      mockListWindows.mockResolvedValue([win('Rechner - Verlauf', 0, 0, 800, 600), win('Rechner', 3840, 731, 320, 500)]);
+
+      await capture.capture({ windowTitle: 'rechner' });
+
+      expect(captureCall().device).toBe('\\\\.\\DISPLAY2');
+    });
+
+    it('should skip a minimized match in favour of a visible one', async () => {
+      mockHelper();
+      mockListWindows.mockResolvedValue([
+        win('Firefox - Start', -32000, -32000, 160, 28),
+        win('Firefox - Docs', 3840, 731, 321, 556),
+      ]);
+
+      await capture.capture({ windowTitle: 'Firefox' });
+
+      expect(captureCall().device).toBe('\\\\.\\DISPLAY2');
+    });
+
+    it('should take the first of two identically titled windows and say so', async () => {
+      mockHelper();
+      mockListWindows.mockResolvedValue([win('Downloads', 3840, 731, 321, 556), win('Downloads', 0, 0, 800, 600)]);
+
+      const result = await capture.capture({ windowTitle: 'Downloads' });
+
+      expect(captureCall().device).toBe('\\\\.\\DISPLAY2');
+      expect(result.note).toContain('2 windows are titled exactly "Downloads"');
+      expect(result.note).toContain('(0, 0), 800x600');
     });
 
     it('should handle monitors with negative coordinates', async () => {

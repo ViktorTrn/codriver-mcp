@@ -13,7 +13,7 @@ import { accessibilityReader } from './modules/accessibility.js';
 import { appLauncher } from './modules/app-launcher.js';
 import { ocrEngine } from './modules/ocr-engine.js';
 import type { ActivityIndicator } from './modules/activity-indicator.js';
-import type { ActiveWindow, Coordinate } from './types/index.js';
+import type { ActiveWindow, Coordinate, Region, ScreenshotResult } from './types/index.js';
 
 export interface ServerOptions {
   /** Told about the start and end of every tool call, to show the user that CoDriver is working */
@@ -83,12 +83,17 @@ export function createServer({ indicator }: ServerOptions = {}): McpServer {
       title: 'Desktop Screenshot',
       description:
         'Take a screenshot of the entire desktop or a specific window. ' +
-        'Returns the image as base64 PNG. Use windowTitle to capture a specific window.',
+        'Returns the image as base64 PNG. Use windowTitle to capture a specific window; ' +
+        'the result then names the window and says how image pixels convert into desktop_click coordinates. ' +
+        'A title that matches several windows is refused with their names.',
       inputSchema: {
         windowTitle: z
           .string()
           .optional()
-          .describe('Title of window to capture (substring match). Omit for full desktop.'),
+          .describe(
+            'Title of window to capture (substring match, ignoring case; a window with exactly this title wins). ' +
+            'Omit for full desktop.'
+          ),
         scale: z
           .number()
           .min(0.1)
@@ -128,7 +133,7 @@ export function createServer({ indicator }: ServerOptions = {}): McpServer {
           },
           {
             type: 'text' as const,
-            text: `Screenshot: ${result.width}x${result.height}px`,
+            text: describeScreenshot(result),
           },
         ],
       };
@@ -775,6 +780,27 @@ async function resolvePoint(screen: number | undefined, x: number, y: number): P
 /** Describe a point for tool output, including the conversion when screen was used */
 function describePoint(screen: number | undefined, x: number, y: number, [dx, dy]: Coordinate): string {
   return screen == null ? `(${x}, ${y})` : `(${x}, ${y}) on screen ${screen} = desktop (${dx}, ${dy})`;
+}
+
+/**
+ * Text accompanying a screenshot: its size and, for a window, which one it is and how its pixels
+ * convert into desktop_click coordinates (on Retina two pixels make one point, and scale shrinks them)
+ */
+function describeScreenshot({ width, height, window, area, note }: ScreenshotResult): string {
+  let text = `Screenshot: ${width}x${height}px`;
+  if (window) text += ` of window "${window.title}" (${window.processName})`;
+  if (area && width > 0 && height > 0) {
+    const [x, y, w, h] = area.map((n) => Math.round(n * 100) / 100) as Region;
+    const term = (origin: number, factor: number, pixel: string) => {
+      const f = Math.round(factor * 10000) / 10000;
+      return f === 1 ? `${origin} + ${pixel}` : `${origin} + ${pixel} * ${f}`;
+    };
+    text +=
+      `\nIt shows the desktop area at (${x}, ${y}), ${w}x${h}. ` +
+      `For desktop_click, image pixel (px, py) is at (${term(x, w / width, 'px')}, ${term(y, h / height, 'py')}).`;
+  }
+  if (note) text += `\n${note}`;
+  return text;
 }
 
 /** Name a window for tool output */

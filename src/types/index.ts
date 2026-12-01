@@ -50,6 +50,15 @@ export interface ScreenshotResult {
   mimeType: string;
   width: number;
   height: number;
+  /** The window captured with windowTitle */
+  window?: { title: string; processName: string };
+  /**
+   * Desktop rectangle the image shows, in the coordinates desktop_click expects, where it is known.
+   * Image pixels and desktop units can differ: points on a Retina display, or after scaling.
+   */
+  area?: Region;
+  /** Why this window was taken where its title alone did not single it out */
+  note?: string;
 }
 
 /** Click options */

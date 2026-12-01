@@ -131,6 +131,42 @@ describe('ScreenCapture on Linux', () => {
       expect(mockSharpInstance.extract).toHaveBeenCalledWith({ left: 100, top: 100, width: 800, height: 600 });
       expect(result.width).toBe(800);
       expect(result.height).toBe(600);
+      expect(result.window).toEqual({ title: 'notes.txt (~/Dokumente) - xed', processName: 'xed' });
+      expect(result.area).toEqual([2020, 100, 800, 600]);
+    });
+
+    it('should refuse a title that matches several visible windows', async () => {
+      mockListWindows.mockResolvedValue([win('Editor - a.txt', 100, 50, 800, 600), win('Editor - b.txt', 200, 150, 640, 480)]);
+
+      await expect(capture.capture({ windowTitle: 'Editor' })).rejects.toThrow('matches 2 windows');
+      expect(mockScreenshot).not.toHaveBeenCalled();
+    });
+
+    it('should prefer the window whose whole title matches, even if a longer title is also visible', async () => {
+      mockListWindows.mockResolvedValue([win('Editor - a.txt', 100, 50, 800, 600), win('editor', 2000, 10, 300, 200)]);
+
+      await capture.capture({ windowTitle: 'Editor' });
+
+      expect(mockScreenshot).toHaveBeenCalledWith({ format: 'png', screen: 'HDMI-1' });
+    });
+
+    it('should take the focused one of two identically titled terminals', async () => {
+      mockListWindows.mockResolvedValue([
+        win('user@host: ~', 100, 50, 800, 600),
+        { ...win('user@host: ~', 2000, 10, 640, 480), isFocused: true },
+      ]);
+
+      const result = await capture.capture({ windowTitle: 'user@host: ~' });
+
+      expect(mockScreenshot).toHaveBeenCalledWith({ format: 'png', screen: 'HDMI-1' });
+      expect(result.note).toBeUndefined();
+    });
+
+    it('should not swap a minimized exact match for a visible partial one', async () => {
+      mockListWindows.mockResolvedValue([win('Editor', 100, 50, 800, 600, false), win('Editor - b.txt', 200, 150, 640, 480)]);
+
+      await expect(capture.capture({ windowTitle: 'Editor' })).rejects.toThrow('"Editor" is not visible');
+      expect(mockScreenshot).not.toHaveBeenCalled();
     });
 
     it('should pick the output showing most of a window that spans two', async () => {
@@ -145,9 +181,10 @@ describe('ScreenCapture on Linux', () => {
     it('should apply a region relative to the window', async () => {
       mockListWindows.mockResolvedValue([win('Editor', 100, 50, 800, 600)]);
 
-      await capture.capture({ windowTitle: 'Editor', region: [10, 20, 30, 40] });
+      const result = await capture.capture({ windowTitle: 'Editor', region: [10, 20, 30, 40] });
 
       expect(mockSharpInstance.extract).toHaveBeenCalledWith({ left: 110, top: 70, width: 30, height: 40 });
+      expect(result.area).toEqual([110, 70, 30, 40]);
     });
 
     it('should throw instead of falling back when the window is not found', async () => {
