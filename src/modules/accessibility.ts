@@ -10,9 +10,9 @@ import { fileURLToPath } from 'node:url';
 import { winHelper } from './win-helper.js';
 import { macHelper } from './mac-helper.js';
 import { windowManager } from './window-manager.js';
-import { emptyListHint, pickWindow } from './window-match.js';
+import { coverNote, emptyListHint, pickWindow } from './window-match.js';
 import { assertX11, runTool } from './linux.js';
-import type { UIElement, ReadUIOptions, RawUIElement, Region } from '../types/index.js';
+import type { UIElement, ReadUIOptions, RawUIElement, Region, WindowInfo } from '../types/index.js';
 
 /** Large trees take a while; the former per-call PowerShell had the same limit */
 const UIA_TIMEOUT_MS = 60_000;
@@ -31,6 +31,9 @@ const MAC_HELPER_NO_APP = 4;
 
 /** No app matched the name, so it is tried as a window title */
 class NoMatchingApp extends Error {}
+
+/** How a cover note puts it for a tree (see coverNote): the AX API reads covered elements too */
+const READ_IN_FULL = 'Its elements are read in full';
 
 /** AT-SPI helper script; two levels up from both src/modules and dist/modules */
 const ATSPI_SCRIPT = fileURLToPath(new URL('../../scripts/atspi_tree.py', import.meta.url));
@@ -63,8 +66,10 @@ export class AccessibilityReader {
   private _refCounter = 0;
 
   /**
-   * Why the last read took the window it took where its title alone did not single it out
-   * (windows with identical titles, see pickWindow); undefined otherwise. macOS only.
+   * What the caller of the last named read should know about its window, or undefined; macOS only:
+   * which of several identically titled windows it is (see pickWindow), which windows lie in front
+   * of it, or that it is not on screen, since a click on a ref reaches whatever lies there.
+   * Shared by all calls, like the ref cache: two reads at once overwrite each other's.
    */
   lastNote: string | undefined;
 
@@ -124,10 +129,13 @@ export class AccessibilityReader {
    */
   private async readTreeMac(windowTitle: string | undefined, maxDepth: number): Promise<RawUIElement[]> {
     const depth = String(maxDepth);
+    // The focused window lies in front, so clicks on its refs reach it
     if (!windowTitle?.trim()) return this.macTree(['ui', depth]);
 
     try {
-      return await this.macTree(['ui', depth, 'app', windowTitle]);
+      const tree = await this.macTree(['ui', depth, 'app', windowTitle]);
+      this.lastNote = await this.reachNote(tree);
+      return tree;
     } catch (error) {
       if (!(error instanceof NoMatchingApp)) throw error;
     }
@@ -139,8 +147,35 @@ export class AccessibilityReader {
       throw new Error(`No app or window matching "${windowTitle}" found${emptyListHint(windows)}`);
     }
     const { window, note } = pickWindow(titled, windowTitle);
-    this.lastNote = note;
+    this.lastNote = [note, coverNote(windows, window, READ_IN_FULL)].filter(Boolean).join('\n') || undefined;
     return this.macTree(['ui', depth, String(window.id)]);
+  }
+
+  /**
+   * Whether clicks on the refs of an app's window (which the helper chose) reach it. The helper
+   * says whether the window is on screen and, if so, gives its window ID: a note says when it is
+   * not (its refs keep their old positions, where something else lies now), or names the windows
+   * in front that overlap it. Only adds information, so it never fails the read.
+   */
+  private async reachNote(tree: RawUIElement[]): Promise<string | undefined> {
+    const root = tree[0];
+    if (root?.onScreen === false) {
+      return (
+        `The window "${root.title ?? ''}" is not on screen (minimized, hidden or on another Space): ` +
+        'a click on its refs lands on whatever lies there now. Bring it on screen and to the front first.'
+      );
+    }
+    if (root?.windowId === undefined) return undefined;
+    let windows: WindowInfo[];
+    try {
+      windows = await windowManager.listWindows();
+    } catch {
+      return undefined;
+    }
+    // Missing from the list: a floating panel, which lies above normal windows, or no list at all
+    // without the Screen Recording permission
+    const listed = windows.find((w) => w.id === root.windowId);
+    return listed ? coverNote(windows, listed, READ_IN_FULL) : undefined;
   }
 
   /** Run `mac_helper ui` with these arguments and parse the tree it prints */

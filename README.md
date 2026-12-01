@@ -217,11 +217,17 @@ This is more reliable than coordinate-based clicking since elements are identifi
 
 On macOS `desktop_read_ui` reads one window: the focused one, or the one `windowTitle` names. An
 app name reads that app's focused window, also a minimized or hidden one, and needs no Screen
-Recording permission; otherwise the text is matched against window titles, by the same rules as
-for window screenshots below. The tree is read through the Accessibility API
-in CoDriver's Swift helper, which asks for all attributes of an element at once; a TextEdit window
-of 49 elements takes about 0.2 s, where the former AppleScript route took 35 s. As on Linux, a
-tree stops at 2000 elements, 500 children per element and 2000 characters of text per element.
+Recording permission; both the shown name and the English one work ("Systemeinstellungen" and
+"System Settings"). Otherwise the text is matched against window titles, by the same rules as for
+window screenshots below. The tree is read through the Accessibility API in CoDriver's Swift
+helper, which asks for all attributes of an element at once; a TextEdit window of 49 elements
+takes about 0.2 s, where the former AppleScript route took 35 s. As on Linux, a tree stops at 2000
+elements, 500 children per element and 2000 characters of text per element.
+
+The elements of a window that lies behind others are read in full, but a click on their refs
+reaches whatever lies on top. The result then names the windows in front that overlap it, or says
+that the window is not on screen at all (minimized, hidden, on another Space); bring it to the
+front with `desktop_windows` before clicking into it.
 
 ## Window Screenshots
 

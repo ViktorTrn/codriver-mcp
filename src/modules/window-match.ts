@@ -23,7 +23,11 @@ export function emptyListHint(windows: WindowInfo[]): string {
  * reaches whatever lies on top (measured: a click into a covered System Settings window brought
  * the Finder window over it to the front). win must be an element of windows.
  */
-export function coverNote(windows: WindowInfo[], win: WindowInfo): string | undefined {
+export function coverNote(
+  windows: WindowInfo[],
+  win: WindowInfo,
+  seen = 'The image shows the window whole',
+): string | undefined {
   const overlaps = (w: WindowInfo) =>
     w.x < win.x + win.width && win.x < w.x + w.width && w.y < win.y + win.height && win.y < w.y + w.height;
   const covering = windows.slice(0, Math.max(0, windows.indexOf(win))).filter(overlaps);
@@ -31,7 +35,7 @@ export function coverNote(windows: WindowInfo[], win: WindowInfo): string | unde
   const shown = covering.slice(0, 3).map((w) => `"${w.title}" (${w.processName})`).join(', ');
   const rest = covering.length > 3 ? ` and ${covering.length - 3} more` : '';
   return (
-    `In front of this window, and overlapping it: ${shown}${rest}. The image shows the window whole, ` +
+    `In front of this window, and overlapping it: ${shown}${rest}. ${seen}, ` +
     'but a click where they overlap reaches them. Bring it to the front first, e.g. with desktop_windows focus.'
   );
 }

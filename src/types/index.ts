@@ -149,4 +149,8 @@ export interface RawUIElement {
   position: [number, number] | null;
   size: [number, number] | null;
   children: RawUIElement[];
+  /** macOS, root of a window read by app name: whether it is on screen (the helper's placement) */
+  onScreen?: boolean;
+  /** macOS, the same root when on screen: its CoreGraphics window ID */
+  windowId?: number;
 }

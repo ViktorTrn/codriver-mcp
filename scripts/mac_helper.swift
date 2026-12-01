@@ -192,9 +192,11 @@ func windowListJSON() -> String {
 
 /// Activates the first regular app whose name contains the search term, ignoring case
 func activate(_ searchTerm: String) -> String {
-    let term = searchTerm.lowercased()
+    // Compared like matchApp, so "System Settings" finds "System\u{AD}einstellungen" here too
+    let term = comparable(searchTerm)
+    guard !term.isEmpty else { return "not found" }
     for app in NSWorkspace.shared.runningApplications where app.activationPolicy == .regular {
-        if (app.localizedName?.lowercased() ?? "").contains(term) {
+        if appNames(app).contains(where: { comparable($0).contains(term) }) {
             app.activate()
             return "focused"
         }
@@ -221,6 +223,10 @@ struct TreeElement: Encodable {
     let position: [Double]?
     let size: [Double]?
     var children: [TreeElement]
+    /// Root only, for a window chosen by app name: whether it is on screen, and its CoreGraphics
+    /// window ID if it is (see placement), so the caller can tell which windows lie in front
+    var onScreen: Bool? = nil
+    var windowId: Int? = nil
 }
 
 /// Asked for in one call per element; osascript asked for each attribute with its own Apple Event
@@ -351,6 +357,44 @@ func matchWindow(_ candidates: [WindowCandidate], title: String, frame: CGRect) 
     return placed.count == 1 ? placed[0] : nil
 }
 
+/// Index of the CoreGraphics window that shows an accessibility window: title and frame first,
+/// then the frame if only one window has it. Unlike matchWindow never by title alone, which would
+/// count a minimized window as on screen next to an on-screen one of the same title.
+func matchOnScreen(_ candidates: [WindowCandidate], title: String, frame: CGRect) -> Int? {
+    func near(_ other: CGRect) -> Bool {
+        abs(other.minX - frame.minX) <= 1 && abs(other.minY - frame.minY) <= 1
+            && abs(other.width - frame.width) <= 1 && abs(other.height - frame.height) <= 1
+    }
+    if let index = candidates.firstIndex(where: { $0.title == title && near($0.frame) }) { return index }
+    let placed = candidates.indices.filter { near(candidates[$0].frame) }
+    return placed.count == 1 ? placed[0] : nil
+}
+
+func cgBounds(_ info: [String: Any]) -> CGRect {
+    (info[kCGWindowBounds as String] as? NSDictionary).flatMap { CGRect(dictionaryRepresentation: $0 as CFDictionary) } ?? .zero
+}
+
+/// Whether an app's accessibility window is on screen, and its CoreGraphics window ID if so; nil
+/// where that cannot be told. Not on screen: minimized, its app hidden, or on another Space (no
+/// on-screen window of the app has its frame). The list holds all layers, so a floating panel
+/// counts, and frames and owners need no Screen Recording permission, only titles do.
+func placement(of window: AXUIElement, app: NSRunningApplication) -> (onScreen: Bool, windowId: Int?)? {
+    if app.isHidden { return (false, nil) }
+    if (attribute(window, kAXMinimizedAttribute) as? NSNumber)?.boolValue == true { return (false, nil) }
+    guard let origin = pointValue(attribute(window, kAXPositionAttribute)),
+          let size = sizeValue(attribute(window, kAXSizeAttribute)),
+          let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+        return nil
+    }
+    let own = list.filter { ($0[kCGWindowOwnerPID as String] as? Int) == Int(app.processIdentifier) }
+    let candidates = own.map { WindowCandidate(title: $0[kCGWindowName as String] as? String ?? "", frame: cgBounds($0)) }
+    let title = attribute(window, kAXTitleAttribute) as? String ?? ""
+    guard let index = matchOnScreen(candidates, title: title, frame: CGRect(origin: origin, size: size)) else {
+        return (false, nil)
+    }
+    return (true, own[index][kCGWindowNumber as String] as? Int)
+}
+
 /// The accessibility window behind a CoreGraphics window ID, as the window list reports it
 func window(withId id: CGWindowID) throws -> AXUIElement {
     guard let info = (CGWindowListCopyWindowInfo([.optionIncludingWindow], id) as? [[String: Any]])?.first,
@@ -359,8 +403,7 @@ func window(withId id: CGWindowID) throws -> AXUIElement {
     }
     let owner = info[kCGWindowOwnerName as String] as? String ?? "process \(pid)"
     let title = info[kCGWindowName as String] as? String ?? ""
-    let bounds = (info[kCGWindowBounds as String] as? NSDictionary)
-        .flatMap { CGRect(dictionaryRepresentation: $0 as CFDictionary) } ?? .zero
+    let bounds = cgBounds(info)
 
     var listed: AnyObject?
     let listError = AXUIElementCopyAttributeValue(AXUIElementCreateApplication(pid_t(pid)), kAXWindowsAttribute as CFString, &listed)
@@ -388,29 +431,61 @@ enum AppMatch: Equatable {
     case several([String])
 }
 
-/// The app a name means: exactly that name (ignoring case), else the one app whose name contains
-/// it. Several instances of one app count as one; several different apps are refused.
-func matchApp(_ names: [String], _ name: String) -> AppMatch {
-    let needle = name.lowercased()
-    if let index = names.firstIndex(where: { $0.lowercased() == needle }) { return .found(index) }
-    let containing = names.indices.filter { names[$0].lowercased().contains(needle) }
-    guard let first = containing.first else { return .none }
-    var distinct: [String] = []
-    for index in containing where !distinct.contains(names[index]) { distinct.append(names[index]) }
-    return distinct.count == 1 ? .found(first) : .several(distinct)
+/// The app a name means, each app given by the names it answers to (its shown name first): an app
+/// with exactly that name (ignoring case), else the one app with a name containing it. Several
+/// instances of one app count as one; several different apps are refused, also for an exact name
+/// that apps share (executables named "Electron").
+func matchApp(_ apps: [[String]], _ name: String) -> AppMatch {
+    let needle = comparable(name)
+    // Every name contains the empty string
+    guard !needle.isEmpty else { return .none }
+    func pick(_ indices: [Int]) -> AppMatch? {
+        guard let first = indices.first else { return nil }
+        var distinct: [String] = []
+        for index in indices where !distinct.contains(apps[index].first ?? "") { distinct.append(apps[index].first ?? "") }
+        return distinct.count == 1 ? .found(first) : .several(distinct)
+    }
+    return pick(apps.indices.filter { apps[$0].contains { comparable($0) == needle } })
+        ?? pick(apps.indices.filter { apps[$0].contains { comparable($0).contains(needle) } })
+        ?? .none
+}
+
+/// A name as compared: lowercased, without invisible characters such as the soft hyphen that
+/// macOS 27.2 puts into "System\u{AD}einstellungen" or zero-width spaces and joiners
+func comparable(_ name: String) -> String {
+    let visible = name.unicodeScalars.filter { scalar in
+        switch scalar.value {
+        case 0xAD, 0x200B...0x200F, 0x202A...0x202E, 0x2060, 0x2066...0x2069, 0xFEFF: return false
+        default: return true
+        }
+    }
+    return String(String.UnicodeScalarView(visible)).lowercased()
+}
+
+/// The names an app answers to: the shown one, then those of its bundle and executable, which
+/// stay English where the shown one is localized (System Events showed "System Settings")
+func appNames(_ app: NSRunningApplication) -> [String] {
+    var names: [String] = []
+    let candidates = [
+        app.localizedName,
+        app.bundleURL?.deletingPathExtension().lastPathComponent,
+        app.executableURL?.lastPathComponent,
+    ]
+    for case let name? in candidates where !name.isEmpty && !names.contains(name) { names.append(name) }
+    return names
 }
 
 /// A running app's focused window, else its main or first one; minimized and hidden windows count.
 /// Regular apps first: accessory ones, such as an app's "Web Content" or "Networking" helpers,
 /// only when no regular app matches, so they neither crowd an error nor win over a real app.
 /// Exit code 4 when no app has the name, so the caller can try it as a window title.
-func appWindow(named name: String) throws -> AXUIElement {
+func appWindow(named name: String) throws -> (window: AXUIElement, app: NSRunningApplication) {
     let running = NSWorkspace.shared.runningApplications
     var apps = running.filter { $0.activationPolicy == .regular }
-    var names = apps.map { $0.localizedName ?? "" }
+    var names = apps.map(appNames)
     if matchApp(names, name) == .none {
         apps = running.filter { $0.activationPolicy == .accessory }
-        names = apps.map { $0.localizedName ?? "" }
+        names = apps.map(appNames)
     }
     switch matchApp(names, name) {
     case .none:
@@ -422,11 +497,11 @@ func appWindow(named name: String) throws -> AXUIElement {
         let app = AXUIElementCreateApplication(apps[index].processIdentifier)
         for attributeName in [kAXFocusedWindowAttribute, kAXMainWindowAttribute] {
             if let window = attribute(app, attributeName), CFGetTypeID(window) == AXUIElementGetTypeID() {
-                return (window as! AXUIElement)
+                return (window as! AXUIElement, apps[index])
             }
         }
-        if let first = (attribute(app, kAXWindowsAttribute) as? [AXUIElement])?.first { return first }
-        throw CommandError(reason: "\(names[index]) has no window")
+        if let first = (attribute(app, kAXWindowsAttribute) as? [AXUIElement])?.first { return (first, apps[index]) }
+        throw CommandError(reason: "\(names[index].first ?? name) has no window")
     }
 }
 
@@ -442,10 +517,11 @@ func uiTreeJSON(depth: Int, target: TreeTarget) throws -> String {
     // Finding the window keeps the default timeout of 6 s per request: the first requests to an app
     // took up to about 2 s once, and with the tree's 2 s below the window list came back empty
     let root: AXUIElement?
+    var owner: NSRunningApplication?
     switch target {
     case .focused: root = focusedWindow()
     case .window(let id): root = try window(withId: id)
-    case .app(let name): root = try appWindow(named: name)
+    case .app(let name): (root, owner) = try appWindow(named: name)
     }
     guard let root else { return "[]" }
     // A window that cannot be read at all is an error, not a tree of one empty element
@@ -458,7 +534,12 @@ func uiTreeJSON(depth: Int, target: TreeTarget) throws -> String {
     _ = AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 2)
 
     let budget = TreeBudget()
-    let tree = readElement(root, depth: 0, maxDepth: depth, budget: budget)
+    var tree = readElement(root, depth: 0, maxDepth: depth, budget: budget)
+    // A window the helper chose itself: the caller cannot know where it lies
+    if let owner, let placed = placement(of: root, app: owner) {
+        tree?.onScreen = placed.onScreen
+        tree?.windowId = placed.windowId
+    }
     if budget.truncated {
         FileHandle.standardError.write(Data("mac_helper: tree truncated, not all elements are included\n".utf8))
     }
@@ -539,17 +620,43 @@ func selftest() -> [String] {
     expectMatch("within a point of the frame", [WindowCandidate(title: "x", frame: left)], "x",
                 left.offsetBy(dx: 0.5, dy: -0.5), 0)
 
-    // Which running app a name means (VS Code runs as "Code", next to "Code - Insiders")
-    func expectApp(_ what: String, _ names: [String], _ name: String, _ expected: AppMatch) {
-        let found = matchApp(names, name)
+    // Which running app a name means. Each app answers to its localized name and its bundle or
+    // executable name: VS Code runs as "Code" next to "Code - Insiders", both from an executable
+    // named "Electron", and System Settings shows as "Systemeinstellungen" on a German system.
+    func expectApp(_ what: String, _ apps: [[String]], _ name: String, _ expected: AppMatch) {
+        let found = matchApp(apps, name)
         if found != expected { failures.append("app match \(what): got \(found), expected \(expected)") }
     }
-    let apps = ["Code", "Code - Insiders", "TextEdit"]
+    let apps = [["Code", "Electron"], ["Code - Insiders", "Electron"], ["TextEdit"], ["Systemeinstellungen", "System Settings"]]
     expectApp("exact name before a longer one", apps, "code", .found(0))
     expectApp("part of two names", apps, "Cod", .several(["Code", "Code - Insiders"]))
     expectApp("part of one name", apps, "insiders", .found(1))
     expectApp("no such app", apps, "Excel", .none)
-    expectApp("two instances of one app", ["Code", "Code", "TextEdit"], "Cod", .found(0))
+    expectApp("two instances of one app", [["Code"], ["Code"], ["TextEdit"]], "Cod", .found(0))
+    expectApp("the English name of a localized app", apps, "system settings", .found(3))
+    expectApp("part of the English name", apps, "Settings", .found(3))
+    expectApp("an executable name that two apps share", apps, "Electron", .several(["Code", "Code - Insiders"]))
+    // macOS 27.2 shows it with a soft hyphen: "System\u{AD}einstellungen"
+    expectApp("a name with a soft hyphen in it", [["System\u{AD}einstellungen", "System Settings"]],
+              "systemeinstellungen", .found(0))
+    expectApp("a name with a direction mark in it", [["\u{200E}TextEdit"]], "textedit", .found(0))
+    expectApp("a name of invisible characters only", apps, "\u{AD}\u{200B}", .none)
+
+    // Whether an accessibility window is on screen: one of the app's on-screen CoreGraphics windows
+    // (all layers) has its frame. A title alone must not do: a minimized "Unbenannt" next to an
+    // on-screen "Unbenannt" would count as on screen.
+    func expectOnScreen(_ what: String, _ candidates: [WindowCandidate], _ title: String, _ frame: CGRect, _ expected: Int?) {
+        let found = matchOnScreen(candidates, title: title, frame: frame)
+        if found != expected {
+            failures.append("on screen \(what): got \(found.map(String.init) ?? "none"), expected \(expected.map(String.init) ?? "none")")
+        }
+    }
+    expectOnScreen("same title elsewhere", [WindowCandidate(title: "Unbenannt", frame: right)], "Unbenannt", left, nil)
+    expectOnScreen("title and frame", twins, "Unbenannt", right, 1)
+    expectOnScreen("frame without titles (no Screen Recording)",
+                   [WindowCandidate(title: "", frame: left), WindowCandidate(title: "", frame: right)], "Notizen", right, 1)
+    expectOnScreen("a frame two untitled windows share", [WindowCandidate(title: "", frame: left),
+                                                          WindowCandidate(title: "", frame: left)], "Notizen", left, nil)
     return failures
 }
 

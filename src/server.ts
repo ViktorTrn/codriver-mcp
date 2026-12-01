@@ -516,7 +516,7 @@ export function createServer({ indicator }: ServerOptions = {}): McpServer {
 
       const tree = accessibilityReader.formatTree(elements);
       const count = countElements(elements);
-      // Which of several identically titled windows was read
+      // Which window was read, and whether clicks on its refs reach it
       const note = accessibilityReader.lastNote ? `\n${accessibilityReader.lastNote}` : '';
 
       return {

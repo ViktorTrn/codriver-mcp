@@ -474,13 +474,13 @@ describe('AccessibilityReader', () => {
         );
       });
 
-      it('should let the helper find an app by name first, without the window list', async () => {
-        // Apps are found without Screen Recording, also with minimized or hidden windows
+      it('should let the helper find an app by name first, in one query', async () => {
+        // Apps are found without the window list: also with minimized or hidden windows, and without
+        // Screen Recording (the list is consulted afterwards only for windows in front)
         await reader.readUI({ windowTitle: 'TextEdit' });
 
         expect(uiArgs()).toEqual(['ui', '10', 'app', 'TextEdit']);
         expect(mockQuery).toHaveBeenCalledTimes(1);
-        expect(mockListWindows).not.toHaveBeenCalled();
       });
 
       it('should pass on the helper\'s refusal of a name that several apps share', async () => {
@@ -533,6 +533,104 @@ describe('AccessibilityReader', () => {
 
         await reader.readUI();
         expect(reader.lastNote).toBeUndefined();
+      });
+
+      describe('windows a click cannot reach', () => {
+        const terminal = { ...macWin(1142, '~/Coding — claude', 'Terminal'), x: 0, y: 39, width: 888, height: 1067 };
+        const settings = { ...macWin(1013, 'Festplattenvollzugriff', 'Systemeinstellungen'), x: 773, y: 435, width: 845, height: 625 };
+        /** The tree the helper reads for an app name; its root says where the window lies */
+        function appTree(placement: { onScreen?: boolean; windowId?: number }) {
+          return [{ role: 'AXWindow', title: 'Festplattenvollzugriff', position: [773, 435], size: [845, 625], children: [], ...placement }];
+        }
+        const settingsTree = appTree({ onScreen: true, windowId: 1013 });
+
+        it('should name the windows in front of an app\'s window, since a click on its refs reaches them', async () => {
+          mockMacTree(settingsTree);
+          mockListWindows.mockResolvedValue([terminal, settings]);
+
+          await reader.readUI({ windowTitle: 'Systemeinstellungen' });
+
+          expect(reader.lastNote).toContain('In front of this window');
+          expect(reader.lastNote).toContain('"~/Coding — claude" (Terminal)');
+          expect(reader.lastNote).toContain('Its elements are read in full');
+        });
+
+        it('should find the app\'s window in the list by its window ID, not by title and frame', async () => {
+          // Another window with the same title and frame lies in front: only the ID tells them apart
+          const pages = { ...settings, id: 77, processName: 'Pages' };
+          mockMacTree(settingsTree);
+          mockListWindows.mockResolvedValue([terminal, pages, settings]);
+
+          await reader.readUI({ windowTitle: 'Systemeinstellungen' });
+
+          expect(reader.lastNote).toContain('(Pages)');
+        });
+
+        it('should say when the helper finds the window off screen, and that a click lands on something else', async () => {
+          mockMacTree(appTree({ onScreen: false }));
+          mockListWindows.mockResolvedValue([terminal]);
+
+          await reader.readUI({ windowTitle: 'Systemeinstellungen' });
+
+          expect(reader.lastNote).toContain('"Festplattenvollzugriff" is not on screen');
+          expect(reader.lastNote).toContain('whatever lies there now');
+        });
+
+        it('should say nothing about an on-screen window that is not in the list of normal windows', async () => {
+          // A floating panel (a higher window level) lies above normal windows
+          mockMacTree(appTree({ onScreen: true, windowId: 4242 }));
+          mockListWindows.mockResolvedValue([terminal, settings]);
+
+          await reader.readUI({ windowTitle: 'Systemeinstellungen' });
+
+          expect(reader.lastNote).toBeUndefined();
+        });
+
+        it('should not claim anything without a window list, as without Screen Recording', async () => {
+          mockMacTree(settingsTree);
+          mockListWindows.mockResolvedValue([]);
+
+          await reader.readUI({ windowTitle: 'Systemeinstellungen' });
+
+          expect(reader.lastNote).toBeUndefined();
+        });
+
+        it('should not list windows where the helper could not place the window', async () => {
+          mockMacTree(appTree({}));
+
+          await reader.readUI({ windowTitle: 'Systemeinstellungen' });
+
+          expect(mockListWindows).not.toHaveBeenCalled();
+          expect(reader.lastNote).toBeUndefined();
+        });
+
+        it('should say nothing about a window in front', async () => {
+          mockMacTree(settingsTree);
+          mockListWindows.mockResolvedValue([settings, terminal]);
+
+          await reader.readUI({ windowTitle: 'Systemeinstellungen' });
+
+          expect(reader.lastNote).toBeUndefined();
+        });
+
+        it('should name the windows in front of a window chosen by title', async () => {
+          mockQuery.mockRejectedValueOnce(helperError(4, 'no app named "Festplatten"')).mockResolvedValue('[]');
+          mockListWindows.mockResolvedValue([terminal, settings]);
+
+          await reader.readUI({ windowTitle: 'Festplatten' });
+
+          expect(reader.lastNote).toContain('"~/Coding — claude" (Terminal)');
+        });
+
+        it('should still read the tree when the window list fails', async () => {
+          mockMacTree(settingsTree);
+          mockListWindows.mockRejectedValue(new Error('Screen Recording permission not granted'));
+
+          const elements = await reader.readUI({ windowTitle: 'Systemeinstellungen' });
+
+          expect(elements).toHaveLength(1);
+          expect(reader.lastNote).toBeUndefined();
+        });
       });
 
       it('should never run osascript', async () => {
