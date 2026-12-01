@@ -80,13 +80,45 @@ describe('ScreenCapture on Linux', () => {
   });
 
   describe('capture', () => {
-    it('should capture the primary output by default', async () => {
+    it('should capture the primary output by default, fitted to 1568 pixels like a window', async () => {
+      // The primary output listed second, so taking the first one would fail
+      mockListDisplays.mockResolvedValue([
+        { id: 'HDMI-1', name: 'HDMI-1', width: 2560, height: 1440, offsetX: 0, offsetY: 0, primary: false },
+        { id: 'eDP-1', name: 'eDP-1', width: 1920, height: 1080, offsetX: 2560, offsetY: 0, primary: true },
+      ]);
+
       const result = await capture.capture();
 
       expect(mockScreenshot).toHaveBeenCalledWith({ format: 'png' });
-      expect(result.width).toBe(1920);
-      expect(result.height).toBe(1080);
+      expect(result.area).toEqual([2560, 0, 1920, 1080]);
+      expect(mockSharpInstance.resize).toHaveBeenCalledWith(1568, 882);
+      expect([result.width, result.height]).toEqual([1568, 882]);
       expect(result.mimeType).toBe('image/png');
+    });
+
+    it('should take the first output by default where none is primary, as screenshot-desktop does', async () => {
+      mockListDisplays.mockResolvedValue(DISPLAYS.map((d) => ({ ...d, primary: false })));
+
+      const result = await capture.capture();
+
+      expect(result.area).toEqual([0, 0, 1920, 1080]);
+    });
+
+    it('should say where an output chosen by index lies', async () => {
+      mockSharpInstance.metadata.mockResolvedValueOnce({ width: 2560, height: 1440 });
+
+      const result = await capture.capture({ screen: 1 });
+
+      expect(result.area).toEqual([1920, 0, 2560, 1440]);
+    });
+
+    it('should still capture the primary output when xrandr fails, only without the conversion', async () => {
+      mockListDisplays.mockRejectedValue(exitError(127));
+
+      const result = await capture.capture();
+
+      expect(mockScreenshot).toHaveBeenCalledWith({ format: 'png' });
+      expect(result.area).toBeUndefined();
     });
 
     it('should pass the output name for a display index', async () => {

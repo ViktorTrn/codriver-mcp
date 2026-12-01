@@ -20,15 +20,16 @@ import { randomUUID } from 'node:crypto';
 import { windowManager } from './window-manager.js';
 import { coverNote, pickWindow, windowsTitled } from './window-match.js';
 import { winHelper } from './win-helper.js';
+import { macHelper } from './mac-helper.js';
 import { assertX11 } from './linux.js';
 import type { ScreenshotOptions, ScreenshotResult, DisplayInfo, Region, Coordinate, WindowInfo } from '../types/index.js';
 
 /**
- * Longest edge of a window screenshot without an explicit scale. Claude models before Opus 4.7
- * resize larger images (later ones at 2576), and the click conversion holds only for the image
- * as delivered.
+ * Longest edge of a screenshot (window or screen) without an explicit scale. Claude models before
+ * Opus 4.7 resize larger images (later ones at 2576), and the click conversion holds only for the
+ * image as delivered.
  */
-const MAX_WINDOW_EDGE = 1568;
+const MAX_IMAGE_EDGE = 1568;
 
 /** A 4K PNG takes about 0.2 s in the helper; leave room for a slow disk or antivirus scan */
 const CAPTURE_TIMEOUT_MS = 30_000;
@@ -74,14 +75,28 @@ function removeCapture(path: string, captureFailed: boolean): void {
   }, REMOVE_RETRY_MS).unref();
 }
 
-/** Monitor in virtual desktop coordinates (physical pixels) */
+/** Monitor in virtual desktop coordinates: physical pixels on Windows and Linux, points on macOS */
 interface Monitor {
-  /** Device name on Windows (`\\.\DISPLAY1`), xrandr output name on Linux (`eDP-1`) */
+  /** Device name on Windows (`\\.\DISPLAY1`), xrandr output name on Linux (`eDP-1`), display name on macOS */
   name: string;
   x: number;
   y: number;
   width: number;
   height: number;
+  /** Linux and macOS; on Windows the primary monitor is the one at (0, 0) */
+  primary?: boolean;
+}
+
+/** A monitor's rectangle as a region */
+const rect = (m: Monitor): Region => [m.x, m.y, m.width, m.height];
+
+/**
+ * List displays on macOS through the Swift helper: the main one first, as screencapture -D counts
+ * them, with bounds in points
+ */
+async function listMacDisplays(): Promise<Monitor[]> {
+  const displays = JSON.parse(await macHelper.query(['displays'])) as Array<Monitor & { main: boolean }>;
+  return displays.map(({ name, x, y, width, height, main }) => ({ name, x, y, width, height, primary: main }));
 }
 
 /** List monitors on Windows, in virtual desktop coordinates (physical pixels) */
@@ -102,6 +117,7 @@ async function listLinuxMonitors(): Promise<Monitor[]> {
       y: d.offsetY ?? 0,
       width: d.width ?? 0,
       height: d.height ?? 0,
+      primary: d.primary === true,
     }));
   } catch (error) {
     throw new Error(`Failed to list displays: ${describeLinuxCaptureError(error)}`);
@@ -129,14 +145,14 @@ function describeLinuxCaptureError(error: unknown): string {
 }
 
 /**
- * Capture one window on macOS by its window ID: only that window, also where others cover it,
- * without its shadow, at the display's backing scale (two pixels per point on Retina).
+ * Run macOS's screencapture with these options (without sound, as PNG) and return the image.
+ * what names the subject in the error.
  */
-function captureMacWindow(win: WindowInfo): Promise<Buffer> {
+function screencapture(options: string[], what: string): Promise<Buffer> {
   // Tool calls can run in parallel, so the name must not depend on the time alone
-  const imgPath = join(tmpdir(), `codriver_window_${randomUUID()}.png`);
+  const imgPath = join(tmpdir(), `codriver_screenshot_${randomUUID()}.png`);
   return new Promise((resolve, reject) => {
-    execFile('screencapture', ['-x', '-o', '-l', String(win.id), '-t', 'png', imgPath], {
+    execFile('screencapture', ['-x', ...options, '-t', 'png', imgPath], {
       timeout: 15000,
     }, (err, _stdout, stderr) => {
       try {
@@ -145,12 +161,20 @@ function captureMacWindow(win: WindowInfo): Promise<Buffer> {
         resolve(readFileSync(imgPath));
       } catch (error) {
         const reason = error instanceof Error ? error.message : String(error);
-        reject(new Error(`Failed to capture window "${win.title}" (${win.processName}): ${reason}`));
+        reject(new Error(`Failed to capture ${what}: ${reason}`));
       } finally {
         try { unlinkSync(imgPath); } catch { /* never written */ }
       }
     });
   });
+}
+
+/**
+ * Capture one window on macOS by its window ID: only that window, also where others cover it,
+ * without its shadow, at the display's backing scale (two pixels per point on Retina).
+ */
+function captureMacWindow(win: WindowInfo): Promise<Buffer> {
+  return screencapture(['-o', '-l', String(win.id)], `window "${win.title}" (${win.processName})`);
 }
 
 /** Intersection of two rectangles, or null if they do not overlap */
@@ -220,7 +244,10 @@ export class ScreenCapture {
     let note: string | undefined;
     /** Desktop area the final image shows */
     let area: Region | undefined;
-    /** Desktop rectangle of the whole captured image, where its pixels are not desktop units (macOS) */
+    /**
+     * Desktop rectangle the whole captured image shows, where it is known: a macOS window, or the
+     * screen. Its pixels can differ from desktop units (points on a Retina display).
+     */
     let frame: Region | undefined;
 
     if (process.platform === 'win32') {
@@ -238,6 +265,14 @@ export class ScreenCapture {
           throw new Error(`Display ${screenId} not found. Use desktop_displays to list available monitors.`);
         }
         deviceName = monitor.name;
+        frame = rect(monitor);
+      } else {
+        // The primary monitor, which the helper captures without a device name, lies at (0, 0).
+        // Without the list the capture still works, only without the click conversion.
+        const primary = await listWindowsMonitors()
+          .then((monitors) => monitors.find((m) => m.x === 0 && m.y === 0))
+          .catch(() => undefined);
+        if (primary) frame = rect(primary);
       }
 
       const imgPath = join(tmpdir(), `codriver_screenshot_${Date.now()}.png`);
@@ -265,6 +300,14 @@ export class ScreenCapture {
           throw new Error(`Display ${screenId} not found. Use desktop_displays to list available monitors.`);
         }
         output = monitor.name;
+        frame = rect(monitor);
+      } else {
+        // screenshot-desktop takes the primary output, else the first one. Without the list (no
+        // xrandr) the capture still works, only without the click conversion.
+        const primary = await listLinuxMonitors()
+          .then((monitors) => monitors.find((m) => m.primary) ?? monitors[0])
+          .catch(() => undefined);
+        if (primary) frame = rect(primary);
       }
 
       try {
@@ -281,9 +324,20 @@ export class ScreenCapture {
       buffer = await captureMacWindow(window);
       frame = [window.x, window.y, window.width, window.height];
     } else {
-      const captureOpts: { format: 'png'; screen?: number } = { format: 'png' };
-      if (screenId != null) captureOpts.screen = screenId;
-      buffer = await screenshot(captureOpts);
+      // A display by its index in the helper's list, which screencapture -D counts from 1 (the
+      // main display). Without the list only the main display can be captured, without the click
+      // conversion; a chosen display needs it.
+      const displays = await listMacDisplays().catch((error: unknown) => {
+        if (screenId != null) throw error;
+        return undefined;
+      });
+      const index = screenId ?? 0;
+      if (screenId != null && !displays?.[screenId]) {
+        throw new Error(`Display ${screenId} not found. Use desktop_displays to list available monitors.`);
+      }
+      buffer = await screencapture(['-D', String(index + 1)], `display ${index}`);
+      const display = displays?.[index];
+      if (display) frame = rect(display);
     }
 
     let image = sharp(buffer);
@@ -307,12 +361,13 @@ export class ScreenCapture {
       height = rh;
     }
 
-    // A window comes at one pixel per desktop unit, so image pixels add straight onto its position,
-    // and at most MAX_WINDOW_EDGE pixels long, unless a scale was asked for
+    // A window or screen whose place is known comes at one pixel per desktop unit, so image pixels
+    // add straight onto its position, and at most MAX_IMAGE_EDGE pixels long, unless a scale was
+    // asked for
     let scale = options.scale ?? 1.0;
-    if (options.scale === undefined && window && area && width > 0 && height > 0) {
+    if (options.scale === undefined && area && width > 0 && height > 0) {
       const pixelsPerUnit = width / area[2];
-      scale = Math.min(1, 1 / pixelsPerUnit, MAX_WINDOW_EDGE / Math.max(width, height));
+      scale = Math.min(1, 1 / pixelsPerUnit, MAX_IMAGE_EDGE / Math.max(width, height));
     }
 
     // Scale down if requested
@@ -353,19 +408,16 @@ export class ScreenCapture {
    * On Windows and Linux the id is the index to pass as desktop_screenshot's screen parameter.
    */
   async listDisplays(): Promise<DisplayInfo[]> {
-    const monitors = await listMonitors();
-    if (monitors) {
-      return monitors.map((m, index) => ({
-        id: index,
-        name: m.name,
-        x: m.x,
-        y: m.y,
-        width: m.width,
-        height: m.height,
-      }));
-    }
-    const displays = await screenshot.listDisplays();
-    return displays.map((d) => ({ id: Number(d.id), name: d.name }));
+    // On macOS in points, indexed as desktop_screenshot's screen counts them
+    const monitors = (await listMonitors()) ?? (await listMacDisplays());
+    return monitors.map((m, index) => ({
+      id: index,
+      name: m.name,
+      x: m.x,
+      y: m.y,
+      width: m.width,
+      height: m.height,
+    }));
   }
 
   /**

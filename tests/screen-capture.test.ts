@@ -29,6 +29,21 @@ vi.mock('sharp', () => ({
   default: vi.fn(() => mockSharpInstance),
 }));
 
+// On macOS the screen is captured with screencapture -D; screen-capture-macos.test.ts covers that
+// path. Here the display list fails, so the image keeps its size and the pipeline below is tested.
+vi.mock('node:child_process', () => ({
+  execFile: vi.fn((...call: unknown[]) => (call.at(-1) as Function)(null, '', '')),
+}));
+
+vi.mock('node:fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs')>();
+  return { ...actual, readFileSync: vi.fn(() => Buffer.from('png')), unlinkSync: vi.fn() };
+});
+
+vi.mock('../src/modules/mac-helper.js', () => ({
+  macHelper: { query: vi.fn(async () => { throw new Error('no displays in this test'); }) },
+}));
+
 import { ScreenCapture } from '../src/modules/screen-capture.js';
 
 describe('ScreenCapture', () => {

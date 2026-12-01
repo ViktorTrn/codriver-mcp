@@ -20,6 +20,11 @@ vi.mock('../src/modules/window-manager.js', () => ({
   windowManager: { listWindows: vi.fn() },
 }));
 
+// The displays come from the Swift helper, in points, the main display first (measured on 27.2)
+vi.mock('../src/modules/mac-helper.js', () => ({
+  macHelper: { query: vi.fn() },
+}));
+
 // screencapture delivers the window at the display's backing scale: 586x488 points -> 1172x976 pixels
 const mockSharpInstance = {
   metadata: vi.fn(async () => ({ width: 1172, height: 976 })),
@@ -38,10 +43,21 @@ import { execFile } from 'node:child_process';
 import { unlinkSync } from 'node:fs';
 import screenshot from 'screenshot-desktop';
 import { windowManager } from '../src/modules/window-manager.js';
+import { macHelper } from '../src/modules/mac-helper.js';
 import { ScreenCapture } from '../src/modules/screen-capture.js';
 
 const mockExecFile = vi.mocked(execFile);
 const mockListWindows = vi.mocked(windowManager.listWindows);
+const mockQuery = vi.mocked(macHelper.query);
+
+/** The MacBook's Retina display and an external monitor to its right */
+const DISPLAYS = JSON.stringify([
+  { name: 'Built-in Retina Display', x: 0, y: 0, width: 1800, height: 1169, main: true },
+  { name: 'DELL U2720Q', x: 1800, y: 0, width: 1920, height: 1080, main: false },
+]);
+
+/** The screencapture arguments of the capture call */
+const captureArgs = () => mockExecFile.mock.calls[0]![1] as string[];
 
 function win(id: number, title: string, processName = 'TextEdit', x = 195, y = 92, width = 586, height = 488, isFocused = false) {
   return { id, title, processName, x, y, width, height, isFocused };
@@ -67,6 +83,7 @@ describe('ScreenCapture on macOS', () => {
     mockSharpInstance.png.mockReturnThis();
     mockSharpInstance.jpeg.mockReturnThis();
     mockScreencapture();
+    mockQuery.mockResolvedValue(DISPLAYS);
     capture = new ScreenCapture();
   });
 
@@ -161,11 +178,6 @@ describe('ScreenCapture on macOS', () => {
         expect(mockSharpInstance.resize).toHaveBeenCalledWith(293, 244);
       });
 
-      it('should leave a full screenshot at its captured size', async () => {
-        await capture.capture();
-
-        expect(mockSharpInstance.resize).not.toHaveBeenCalled();
-      });
     });
 
     it('should apply a region in image pixels and report the area it covers in points', async () => {
@@ -284,17 +296,70 @@ describe('ScreenCapture on macOS', () => {
   it('should treat an empty windowTitle like none and capture the whole screen', async () => {
     const result = await capture.capture({ windowTitle: '' });
 
-    expect(screenshot).toHaveBeenCalledWith({ format: 'png' });
+    expect(captureArgs()).toContain('-D');
     expect(mockListWindows).not.toHaveBeenCalled();
     expect(result.window).toBeUndefined();
   });
 
-  it('should capture the whole screen without windowTitle', async () => {
-    const result = await capture.capture();
+  describe('whole screen', () => {
+    it('should capture the main display with screencapture and say where it lies, in points', async () => {
+      mockSharpInstance.metadata.mockResolvedValueOnce({ width: 3600, height: 2338 });
 
-    expect(screenshot).toHaveBeenCalledWith({ format: 'png' });
-    expect(mockExecFile).not.toHaveBeenCalled();
-    expect(result.area).toBeUndefined();
-    expect(result.window).toBeUndefined();
+      const result = await capture.capture();
+
+      expect(captureArgs()).toEqual(['-x', '-D', '1', '-t', 'png', expect.stringMatching(/\.png$/)]);
+      expect(screenshot).not.toHaveBeenCalled();
+      expect(result.area).toEqual([0, 0, 1800, 1169]);
+      expect(result.window).toBeUndefined();
+    });
+
+    it('should fit it like a window: one pixel per point, at most 1568 pixels long', async () => {
+      mockSharpInstance.metadata.mockResolvedValueOnce({ width: 3600, height: 2338 });
+
+      await capture.capture();
+
+      expect(mockSharpInstance.resize).toHaveBeenCalledWith(1568, 1018);
+    });
+
+    it('should keep every pixel with scale 1', async () => {
+      mockSharpInstance.metadata.mockResolvedValueOnce({ width: 3600, height: 2338 });
+
+      const result = await capture.capture({ scale: 1 });
+
+      expect(mockSharpInstance.resize).not.toHaveBeenCalled();
+      expect(result.width).toBe(3600);
+    });
+
+    it('should capture another display by its index, numbered as screencapture -D counts', async () => {
+      mockSharpInstance.metadata.mockResolvedValueOnce({ width: 1920, height: 1080 });
+
+      const result = await capture.capture({ screen: 1 });
+
+      expect(captureArgs()).toEqual(['-x', '-D', '2', '-t', 'png', expect.stringMatching(/\.png$/)]);
+      expect(result.area).toEqual([1800, 0, 1920, 1080]);
+    });
+
+    it('should refuse a display that is not there', async () => {
+      await expect(capture.capture({ screen: 5 })).rejects.toThrow('Display 5 not found');
+      expect(mockExecFile).not.toHaveBeenCalled();
+    });
+
+    it('should still capture the main display when the display list fails, only without the conversion', async () => {
+      mockQuery.mockRejectedValue(new Error('helper failed'));
+
+      const result = await capture.capture();
+
+      expect(captureArgs()).toContain('1');
+      expect(result.area).toBeUndefined();
+      expect(mockSharpInstance.resize).not.toHaveBeenCalled();
+    });
+
+    it('should list the displays with their bounds in points, indexed as screen expects', async () => {
+      await expect(capture.listDisplays()).resolves.toEqual([
+        { id: 0, name: 'Built-in Retina Display', x: 0, y: 0, width: 1800, height: 1169 },
+        { id: 1, name: 'DELL U2720Q', x: 1800, y: 0, width: 1920, height: 1080 },
+      ]);
+      expect(mockQuery).toHaveBeenCalledWith(['displays']);
+    });
   });
 });

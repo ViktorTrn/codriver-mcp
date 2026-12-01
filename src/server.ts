@@ -15,6 +15,26 @@ import { ocrEngine } from './modules/ocr-engine.js';
 import type { ActivityIndicator } from './modules/activity-indicator.js';
 import type { ActiveWindow, Coordinate, Region, ScreenshotResult } from './types/index.js';
 
+/** How many screenshots the input tools can still take image pixels of */
+const MAX_SHOTS = 20;
+
+/** Where x/y of an input tool lie: desktop coordinates, or relative to a display or a screenshot */
+interface PointFrame {
+  screen?: number;
+  image?: string;
+}
+
+/** The image parameter of the input tools */
+const imageParam = (what: string) =>
+  z
+    .string()
+    .optional()
+    .describe(
+      `Image ID from desktop_screenshot (e.g. "shot_3"). If set, ${what} are pixels of that image as it was ` +
+      'delivered, and CoDriver converts them into desktop coordinates. Works for window and screen screenshots ' +
+      'at any scale; not with screen.'
+    );
+
 export interface ServerOptions {
   /** Told about the start and end of every tool call, to show the user that CoDriver is working */
   indicator?: Pick<ActivityIndicator, 'begin' | 'end'>;
@@ -51,6 +71,61 @@ export function createServer({ indicator }: ServerOptions = {}): McpServer {
   // desktop_type compares against it to notice focus that moved without CoDriver's doing.
   let lastActiveWindow: ActiveWindow | null | undefined;
 
+  // Screenshots whose desktop area is known, by image ID, so that the input tools can take pixels
+  // of the image a model sees and CoDriver converts them, whatever their scale
+  const shots = new Map<string, { area: Region; width: number; height: number }>();
+  let shotCount = 0;
+
+  /** Keep a screenshot's geometry under a new image ID; none where its place is not known */
+  function rememberShot({ area, width, height }: ScreenshotResult): string | undefined {
+    if (!area || width <= 0 || height <= 0) return undefined;
+    const id = `shot_${++shotCount}`;
+    shots.set(id, { area, width, height });
+    // A model clicks into an image it has just seen; the oldest IDs go
+    if (shots.size > MAX_SHOTS) shots.delete(shots.keys().next().value!);
+    return id;
+  }
+
+  /**
+   * Desktop coordinates of x/y given in desktop coordinates, relative to a display (screen), or as
+   * pixels of a screenshot (image)
+   */
+  async function toDesktop({ screen, image }: PointFrame, x: number, y: number): Promise<Coordinate> {
+    if (image === undefined) return resolvePoint(screen, x, y);
+    const shot = shots.get(image);
+    if (!shot) {
+      throw new Error(
+        `Image "${image}" is not known: only the last ${MAX_SHOTS} screenshots are kept. Take a new desktop_screenshot.`
+      );
+    }
+    if (x < 0 || y < 0 || x >= shot.width || y >= shot.height) {
+      throw new Error(`Pixel (${x}, ${y}) is outside image ${image} (${shot.width}x${shot.height}).`);
+    }
+    // The desktop unit under the centre of the pixel x/y lies in: rounding the pixel's corner, or a
+    // fraction taken as it is, would put the last pixel one unit outside the area (Retina at scale 1)
+    const [ax, ay, aw, ah] = shot.area;
+    return [
+      Math.floor(ax + ((Math.floor(x) + 0.5) * aw) / shot.width),
+      Math.floor(ay + ((Math.floor(y) + 0.5) * ah) / shot.height),
+    ];
+  }
+
+  /** Describe a point for tool output, including the conversion where screen or image was used */
+  function describeIn({ screen, image }: PointFrame, x: number, y: number, point: Coordinate): string {
+    return image === undefined
+      ? describePoint(screen, x, y, point)
+      : `(${x}, ${y}) in image ${image} = desktop (${point[0]}, ${point[1]})`;
+  }
+
+  /** The error for x/y frames that do not go together, or with refs only, or undefined */
+  function frameConflict({ screen, image }: PointFrame, refsOnly: boolean): string | undefined {
+    if (screen != null && image !== undefined) return 'Error: Pass screen or image, not both.';
+    const which = image !== undefined ? 'image' : screen != null ? 'screen' : undefined;
+    return which && refsOnly
+      ? `Error: ${which} applies to x/y only; refs are already in desktop coordinates.`
+      : undefined;
+  }
+
   /**
    * Active window, or undefined if it cannot be determined; never fails the calling tool.
    * required: wait for the answer (expectWindow depends on it). Otherwise the lookup only adds
@@ -83,8 +158,9 @@ export function createServer({ indicator }: ServerOptions = {}): McpServer {
       title: 'Desktop Screenshot',
       description:
         'Take a screenshot of the entire desktop or a specific window. ' +
-        'Returns the image as base64 PNG. Use windowTitle to capture a specific window; ' +
-        'the result then names the window and says how image pixels convert into desktop_click coordinates. ' +
+        'Returns the image as base64 PNG. Use windowTitle to capture a specific window. ' +
+        'The result gives an image ID: pass it as image to desktop_click, desktop_scroll or desktop_drag ' +
+        'with x/y as pixels of this image, and CoDriver converts them into desktop coordinates. ' +
         'A title that matches several windows is refused with their names. ' +
         'On macOS the image shows a window whole even where others cover it, but a click reaches the ' +
         'window on top; the result names such windows, so bring the window to the front before clicking.',
@@ -102,9 +178,9 @@ export function createServer({ indicator }: ServerOptions = {}): McpServer {
           .max(1.0)
           .optional()
           .describe(
-            'Scale factor 0.1-1.0 applied to the captured pixels. Default for the desktop: 1.0. ' +
-            'Default for a window: one pixel per desktop unit (half the pixels of a Retina display) ' +
-            'and at most 1568 pixels long, a size models see without resizing; pass 1.0 for every pixel.'
+            'Scale factor 0.1-1.0 applied to the captured pixels. Default: one pixel per desktop unit ' +
+            '(half the pixels of a Retina display) and at most 1568 pixels long, a size models see without ' +
+            'resizing; pass 1.0 for every pixel.'
           ),
         format: z
           .enum(['png', 'jpeg'])
@@ -125,7 +201,7 @@ export function createServer({ indicator }: ServerOptions = {}): McpServer {
     async ({ windowTitle, scale, format, quality, screen }) => {
       const result = await screenCapture.capture({
         windowTitle,
-        // Left unset, the capture fits a window to its desktop size
+        // Left unset, the capture fits a window or screen to its desktop size
         scale,
         format: format ?? 'png',
         quality: quality ?? 80,
@@ -140,7 +216,7 @@ export function createServer({ indicator }: ServerOptions = {}): McpServer {
           },
           {
             type: 'text' as const,
-            text: describeScreenshot(result),
+            text: describeScreenshot(result, rememberShot(result)),
           },
         ],
       };
@@ -174,23 +250,23 @@ export function createServer({ indicator }: ServerOptions = {}): McpServer {
           .optional()
           .describe(
             'Display ID from desktop_displays. If set, x/y are relative to that display, ' +
-            'i.e. pixel positions in an unscaled desktop_screenshot of it. Windows and Linux only.'
+            'i.e. pixel positions in a desktop_screenshot of it taken with scale 1. Windows and Linux only; ' +
+            'image works for any screenshot.'
           ),
+        image: imageParam('x/y'),
       },
       annotations: {
         destructiveHint: true,
       },
     },
-    async ({ x, y, ref, button, doubleClick, screen }) => {
+    async ({ x, y, ref, button, doubleClick, screen, image }) => {
       let clickX: number;
       let clickY: number;
       let targetDesc: string;
 
-      if (ref && screen != null) {
-        return {
-          content: [{ type: 'text' as const, text: 'Error: screen applies to x/y only; refs are already in desktop coordinates.' }],
-          isError: true,
-        };
+      const conflict = frameConflict({ screen, image }, Boolean(ref));
+      if (conflict) {
+        return { content: [{ type: 'text' as const, text: conflict }], isError: true };
       }
 
       if (ref) {
@@ -206,11 +282,11 @@ export function createServer({ indicator }: ServerOptions = {}): McpServer {
         targetDesc = `${ref} (${el?.role} "${el?.name}") at (${clickX}, ${clickY})`;
       } else if (x != null && y != null) {
         try {
-          [clickX, clickY] = await resolvePoint(screen, x, y);
+          [clickX, clickY] = await toDesktop({ screen, image }, x, y);
         } catch (error) {
           return errorResult(error);
         }
-        targetDesc = describePoint(screen, x, y, [clickX, clickY]);
+        targetDesc = describeIn({ screen, image }, x, y, [clickX, clickY]);
       } else {
         return {
           content: [{ type: 'text' as const, text: 'Error: Provide either (x, y) coordinates or a ref.' }],
@@ -381,14 +457,20 @@ export function createServer({ indicator }: ServerOptions = {}): McpServer {
           .optional()
           .describe(
             'Display ID from desktop_displays. If set, x/y are relative to that display, ' +
-            'i.e. pixel positions in an unscaled desktop_screenshot of it. Windows and Linux only.'
+            'i.e. pixel positions in a desktop_screenshot of it taken with scale 1. Windows and Linux only; ' +
+            'image works for any screenshot.'
           ),
+        image: imageParam('x/y'),
       },
     },
-    async ({ x, y, direction, amount, screen }) => {
+    async ({ x, y, direction, amount, screen, image }) => {
+      const conflict = frameConflict({ screen, image }, false);
+      if (conflict) {
+        return { content: [{ type: 'text' as const, text: conflict }], isError: true };
+      }
       let point: Coordinate;
       try {
-        point = await resolvePoint(screen, x, y);
+        point = await toDesktop({ screen, image }, x, y);
       } catch (error) {
         return errorResult(error);
       }
@@ -402,7 +484,7 @@ export function createServer({ indicator }: ServerOptions = {}): McpServer {
         content: [
           {
             type: 'text' as const,
-            text: `Scrolled ${direction} ${amount ?? 3}x at ${describePoint(screen, x, y, point)}`,
+            text: `Scrolled ${direction} ${amount ?? 3}x at ${describeIn({ screen, image }, x, y, point)}`,
           },
         ],
       };
@@ -619,18 +701,21 @@ export function createServer({ indicator }: ServerOptions = {}): McpServer {
           .optional()
           .describe(
             'Display ID from desktop_displays. If set, startX/startY and endX/endY are relative to that display ' +
-            '(pixel positions in an unscaled desktop_screenshot of it); refs stay in desktop coordinates. Windows and Linux only.'
+            '(pixel positions in a desktop_screenshot of it taken with scale 1); refs stay in desktop coordinates. ' +
+            'Windows and Linux only; image works for any screenshot.'
           ),
+        image: imageParam('startX/startY and endX/endY (not refs)'),
       },
       annotations: {
         destructiveHint: true,
       },
     },
-    async ({ startX, startY, endX, endY, startRef, endRef, screen }) => {
+    async ({ startX, startY, endX, endY, startRef, endRef, screen, image }) => {
       let sx: number, sy: number, ex: number, ey: number;
 
-      if (startRef && endRef && screen != null) {
-        return { content: [{ type: 'text' as const, text: 'Error: screen applies to coordinates only; refs are already in desktop coordinates.' }], isError: true };
+      const conflict = frameConflict({ screen, image }, Boolean(startRef && endRef));
+      if (conflict) {
+        return { content: [{ type: 'text' as const, text: conflict }], isError: true };
       }
 
       // Resolve start position
@@ -642,7 +727,7 @@ export function createServer({ indicator }: ServerOptions = {}): McpServer {
         [sx, sy] = center;
       } else if (startX != null && startY != null) {
         try {
-          [sx, sy] = await resolvePoint(screen, startX, startY);
+          [sx, sy] = await toDesktop({ screen, image }, startX, startY);
         } catch (error) {
           return errorResult(error);
         }
@@ -659,7 +744,7 @@ export function createServer({ indicator }: ServerOptions = {}): McpServer {
         [ex, ey] = center;
       } else if (endX != null && endY != null) {
         try {
-          [ex, ey] = await resolvePoint(screen, endX, endY);
+          [ex, ey] = await toDesktop({ screen, image }, endX, endY);
         } catch (error) {
           return errorResult(error);
         }
@@ -802,7 +887,7 @@ function describePoint(screen: number | undefined, x: number, y: number, [dx, dy
  * Text accompanying a screenshot: its size and, for a window, which one it is and how its pixels
  * convert into desktop_click coordinates (on Retina two pixels make one point, and scale shrinks them)
  */
-function describeScreenshot({ width, height, window, area, note }: ScreenshotResult): string {
+function describeScreenshot({ width, height, window, area, note }: ScreenshotResult, imageId?: string): string {
   let text = `Screenshot: ${width}x${height}px`;
   if (window) text += ` of window "${window.title}" (${window.processName})`;
   if (area && width > 0 && height > 0) {
@@ -811,9 +896,13 @@ function describeScreenshot({ width, height, window, area, note }: ScreenshotRes
       const f = Math.round(factor * 10000) / 10000;
       return f === 1 ? `${origin} + ${pixel}` : `${origin} + ${pixel} * ${f}`;
     };
-    text +=
-      `\nIt shows the desktop area at (${x}, ${y}), ${w}x${h}. ` +
-      `For desktop_click, image pixel (px, py) is at (${term(x, w / width, 'px')}, ${term(y, h / height, 'py')}).`;
+    text += `\nIt shows the desktop area at (${x}, ${y}), ${w}x${h}.`;
+    if (imageId) {
+      text +=
+        ` To click into it, pass image: "${imageId}" with x/y as pixels of this image ` +
+        'to desktop_click, desktop_scroll or desktop_drag; CoDriver converts them.';
+    }
+    text += ` In desktop coordinates, image pixel (px, py) is at (${term(x, w / width, 'px')}, ${term(y, h / height, 'py')}).`;
   }
   if (note) text += `\n${note}`;
   return text;

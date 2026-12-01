@@ -92,8 +92,9 @@ Notes:
   without it they only expose their window. Use `desktop_ocr` or screenshots for those.
 - **`desktop_read_ui` only returns elements that are currently showing** (closed menus,
   inactive tabs and minimized windows have no position to click), limited to 2000 elements per call.
-- **`desktop_screenshot` without `screen`** captures the primary output. With several monitors,
-  pass `screen` (from `desktop_displays`) to both the screenshot and the click so coordinates match.
+- **`desktop_screenshot` without `screen`** captures the primary output; `screen` (from
+  `desktop_displays`) picks another monitor. To click into the image, pass its image ID as `image`
+  to the click (see Screenshots and Clicks below).
 - **`desktop_screenshot` with `windowTitle`** crops the screen to the window's position, so a
   window covered by another one shows what is on top. Focus it first with `desktop_windows`.
 - **`desktop_launch`** accepts the name from the application menu, a desktop file ID
@@ -229,21 +230,27 @@ reaches whatever lies on top. The result then names the windows in front that ov
 that the window is not on screen at all (minimized, hidden, on another Space); bring it to the
 front with `desktop_windows` before clicking into it.
 
-## Window Screenshots
+## Screenshots and Clicks
 
 `desktop_screenshot` with `windowTitle` captures a single window. A window whose whole title
 matches wins over windows whose titles merely contain the text. If several windows with different
 titles remain, the call fails and names them instead of capturing one of them at random. Windows
 with identical titles (two terminals, two untitled documents) cannot be told apart by title: the
 focused one is taken, or else the first in the window list, and the result says so and where the
-others are. The text next to the image names the window and says how image pixels convert into the
-coordinates `desktop_click` expects.
+others are.
 
-Without `scale` a window comes at one pixel per desktop unit, which is half the pixels of a Retina
-display, and at most 1568 pixels on its long edge. Claude models before Opus 4.7 resize larger images
-before they see them (later ones above 2576 pixels), and the conversion holds only for the image as
-delivered. For most windows an image pixel then simply adds onto the window's position. Pass
-`scale: 1` to get every captured pixel.
+The text next to a screenshot gives an image ID such as `shot_3`. Pass it as `image` to
+`desktop_click`, `desktop_scroll` or `desktop_drag` with x/y as pixels of that image, and CoDriver
+converts them into desktop coordinates: `desktop_click { image: "shot_3", x: 130, y: 75 }`. This
+works for windows and whole screens, on every monitor and at any scale; the last 20 screenshots are
+kept. The text also gives the conversion itself, for clicks in desktop coordinates.
+
+Without `scale` a window or screen comes at one pixel per desktop unit, which is half the pixels of
+a Retina display, and at most 1568 pixels on its long edge. Claude models before Opus 4.7 resize
+larger images before they see them (later ones above 2576 pixels), and pixels read off a resized
+image would not match. A 4K monitor therefore comes as 1568x882 pixels, where small text is hard
+to read; capture a window, or pass `scale: 1` to get every captured pixel. `screen` on the input
+tools still takes pixels of a screenshot taken with `scale: 1`.
 
 On macOS the window is taken by its window ID, so windows on top of it do not show. A click still
 reaches whatever lies on top, so the result then names the windows in front that overlap it; bring

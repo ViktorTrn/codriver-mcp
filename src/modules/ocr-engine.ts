@@ -15,8 +15,9 @@ export class OcrEngine {
   async recognize(options: { region?: Region; language?: string } = {}): Promise<OcrResult> {
     const { region, language = 'eng' } = options;
 
-    // Capture screenshot (optionally cropped to region)
-    const screenshot = await screenCapture.capture({ region, format: 'png' });
+    // Capture screenshot (optionally cropped to region). Every captured pixel: without a scale the
+    // capture fits a screen to what a model sees, at most 1568 pixels long, too small for Tesseract.
+    const screenshot = await screenCapture.capture({ region, format: 'png', scale: 1 });
     const imageBuffer = Buffer.from(screenshot.data, 'base64');
 
     const result = await Tesseract.recognize(imageBuffer, language);

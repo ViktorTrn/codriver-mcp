@@ -375,4 +375,46 @@ describe('ScreenCapture on Windows', () => {
 
     expect(captureCall().device).toBe('');
   });
+
+  describe('whole screen like a window', () => {
+    it('should say where the primary display lies, the one at (0, 0), and fit a 4K one to 1568 pixels', async () => {
+      mockHelper();
+      mockSharpInstance.metadata.mockResolvedValueOnce({ width: 3840, height: 2160 });
+
+      const result = await capture.capture();
+
+      expect(result.area).toEqual([0, 0, 3840, 2160]);
+      expect(mockSharpInstance.resize).toHaveBeenCalledWith(1568, 882);
+    });
+
+    it('should say where a display chosen by index lies, also left of the primary one', async () => {
+      mockHelper();
+      mockSharpInstance.metadata.mockResolvedValueOnce({ width: 3840, height: 2160 });
+
+      const result = await capture.capture({ screen: 2 });
+
+      expect(result.area).toEqual([-3840, -97, 3840, 2160]);
+    });
+
+    it('should keep every pixel with scale 1', async () => {
+      mockHelper();
+      mockSharpInstance.metadata.mockResolvedValueOnce({ width: 3840, height: 2160 });
+
+      await capture.capture({ scale: 1 });
+
+      expect(mockSharpInstance.resize).not.toHaveBeenCalled();
+    });
+
+    it('should still capture the primary display when the monitor list fails, only without the conversion', async () => {
+      mockRequest.mockImplementation(async (command: string) => {
+        if (command === 'monitors') throw new Error('helper busy');
+        return 'captured';
+      });
+
+      const result = await capture.capture();
+
+      expect(captureCall().device).toBe('');
+      expect(result.area).toBeUndefined();
+    });
+  });
 });

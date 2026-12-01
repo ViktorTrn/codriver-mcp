@@ -97,7 +97,7 @@ export interface DragOptions {
 export interface DisplayInfo {
   id: number;
   name: string;
-  /** Bounds in virtual desktop coordinates (Windows and Linux, may be negative on Windows) */
+  /** Bounds in virtual desktop coordinates: pixels on Windows and Linux, points on macOS; may be negative */
   x?: number;
   y?: number;
   width?: number;

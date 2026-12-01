@@ -42,7 +42,9 @@ describe('OcrEngine', () => {
   it('should capture screenshot and run OCR', async () => {
     const result = await ocr.recognize();
 
-    expect(mockCapture).toHaveBeenCalledWith({ region: undefined, format: 'png' });
+    // scale 1: without it the capture fits the screen to what a model can see, at most 1568
+    // pixels long, and small text becomes unreadable for Tesseract
+    expect(mockCapture).toHaveBeenCalledWith({ region: undefined, format: 'png', scale: 1 });
     expect(mockRecognize).toHaveBeenCalled();
     expect(result.text).toBe('Hello World');
     expect(result.confidence).toBe(92.5);
@@ -54,6 +56,7 @@ describe('OcrEngine', () => {
     expect(mockCapture).toHaveBeenCalledWith({
       region: [100, 200, 400, 300],
       format: 'png',
+      scale: 1,
     });
   });
 

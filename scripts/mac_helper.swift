@@ -14,6 +14,7 @@
 // With arguments, once per query, printing the result:
 //
 //   windows            the on-screen windows as JSON
+//   displays           the active displays as JSON, main first, bounds in points
 //   activate <name>    activates the first regular app whose name contains <name>: "focused" or "not found"
 //   ui <depth> [<id> | app <name>]
 //                      the accessibility tree of the focused window, of the window with that
@@ -188,6 +189,39 @@ func windowListJSON() -> String {
         return "[]"
     }
     return json
+}
+
+struct DisplayEntry: Codable {
+    let name: String
+    let x: Int
+    let y: Int
+    let width: Int
+    let height: Int
+    let main: Bool
+}
+
+/// The active displays as JSON, the main one first as screencapture -D counts them (-D 1 is the
+/// main display), with bounds in points: the space of window bounds and mouse events
+func displaysJSON() -> String {
+    var count: UInt32 = 0
+    guard CGGetActiveDisplayList(0, nil, &count) == .success, count > 0 else { return "[]" }
+    var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
+    guard CGGetActiveDisplayList(count, &ids, &count) == .success else { return "[]" }
+    var names: [CGDirectDisplayID: String] = [:]
+    for screen in NSScreen.screens {
+        if let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber {
+            names[number.uint32Value] = screen.localizedName
+        }
+    }
+    let active = ids.prefix(Int(count))
+    let ordered = active.filter { CGDisplayIsMain($0) != 0 } + active.filter { CGDisplayIsMain($0) == 0 }
+    let entries = ordered.map { id -> DisplayEntry in
+        let bounds = CGDisplayBounds(id)
+        return DisplayEntry(name: names[id] ?? "Display \(id)", x: Int(bounds.minX), y: Int(bounds.minY),
+                            width: Int(bounds.width), height: Int(bounds.height), main: CGDisplayIsMain(id) != 0)
+    }
+    guard let data = try? JSONEncoder().encode(entries) else { return "[]" }
+    return String(decoding: data, as: UTF8.self)
 }
 
 /// Activates the first regular app whose name contains the search term, ignoring case
@@ -697,6 +731,8 @@ if let query = arguments.first {
         print(windowListJSON())
     case ("activate", 2):
         print(activate(arguments[1]))
+    case ("displays", 1):
+        print(displaysJSON())
     case ("ui", 2), ("ui", 3), ("ui", 4):
         runTreeQuery(arguments)
     case ("selftest", 1):
@@ -704,7 +740,7 @@ if let query = arguments.first {
         print(failures.isEmpty ? "ok" : failures.joined(separator: "\n"))
         exit(failures.isEmpty ? 0 : 1)
     default:
-        FileHandle.standardError.write(Data("usage: mac_helper [windows | activate <name> | ui <depth> [<windowId> | app <name>] | selftest]\n".utf8))
+        FileHandle.standardError.write(Data("usage: mac_helper [windows | displays | activate <name> | ui <depth> [<windowId> | app <name>] | selftest]\n".utf8))
         exit(2)
     }
     exit(0)
