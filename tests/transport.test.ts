@@ -17,20 +17,24 @@ vi.mock('@modelcontextprotocol/sdk/server/express.js', () => {
   };
 });
 
+// Class mocks take a function, not an arrow function: the code constructs them with new, and since
+// Vitest 4 a mock called with new constructs its implementation, which an arrow function cannot be
 vi.mock('@modelcontextprotocol/sdk/server/streamableHttp.js', () => ({
-  StreamableHTTPServerTransport: vi.fn().mockImplementation(() => ({
-    handleRequest: vi.fn(),
-    sessionId: 'test-session',
-    start: vi.fn(),
-    close: vi.fn(),
-    send: vi.fn(),
-  })),
+  StreamableHTTPServerTransport: vi.fn().mockImplementation(function () {
+    return {
+      handleRequest: vi.fn(),
+      sessionId: 'test-session',
+      start: vi.fn(),
+      close: vi.fn(),
+      send: vi.fn(),
+    };
+  }),
 }));
 
 vi.mock('@modelcontextprotocol/sdk/server/mcp.js', () => ({
-  McpServer: vi.fn().mockImplementation(() => ({
-    connect: vi.fn(),
-  })),
+  McpServer: vi.fn().mockImplementation(function () {
+    return { connect: vi.fn() };
+  }),
 }));
 
 import { createMcpExpressApp } from '@modelcontextprotocol/sdk/server/express.js';
