@@ -12,7 +12,7 @@ import { promisify } from 'node:util';
 import { assertX11, exitCode, listX11Windows, runTool, windowIdArg } from './linux.js';
 import { macHelper } from './mac-helper.js';
 import { winHelper } from './win-helper.js';
-import type { ActiveWindow, WindowInfo } from '../types/index.js';
+import type { ActiveWindow, WindowFrame, WindowInfo } from '../types/index.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -80,6 +80,24 @@ export class WindowManager {
     if (process.platform === 'win32') return this.focusWindowWindows(String(titleOrId));
     if (process.platform === 'linux') return this.focusWindowLinux(titleOrId);
     throw new Error(`Window focus not implemented for ${process.platform}.`);
+  }
+
+  /**
+   * Where a window lies now, by its ID in the window list, or null where it is not on screen
+   * (closed, minimized, hidden, on another Space or virtual desktop). A ref click asks before every
+   * click, so macOS asks the long-running helper (CoreGraphics answers fresh there, unlike AppKit's
+   * frontmost app) instead of starting one for the whole list. Windows has its own command: the
+   * window list keeps minimized windows and those on another virtual desktop.
+   */
+  async windowFrame(id: number): Promise<WindowFrame | null> {
+    if (process.platform === 'darwin') {
+      return JSON.parse(await macHelper.request(`frame ${id}`)) as WindowFrame | null;
+    }
+    if (process.platform === 'win32') {
+      return JSON.parse(await winHelper.request('frame', [String(id)])) as WindowFrame | null;
+    }
+    const window = (await this.listWindows()).find((w) => w.id === id);
+    return window ? { x: window.x, y: window.y, width: window.width, height: window.height } : null;
   }
 
   /**

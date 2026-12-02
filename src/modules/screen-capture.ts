@@ -143,7 +143,17 @@ function describeLinuxCaptureError(error: unknown): string {
  * Run macOS's screencapture with these options (without sound, as PNG) and return the image.
  * what names the subject in the error.
  */
-function screencapture(options: string[], what: string): Promise<Buffer> {
+async function screencapture(options: string[], what: string): Promise<Buffer> {
+  try {
+    return await runScreencapture(options);
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    throw new Error(`Failed to capture ${what}: ${reason}${await screenRecordingHint()}`);
+  }
+}
+
+/** screencapture itself; fails with its reason, e.g. "could not create image from window" */
+function runScreencapture(options: string[]): Promise<Buffer> {
   // Tool calls can run in parallel, so the name must not depend on the time alone
   const imgPath = join(tmpdir(), `codriver_screenshot_${randomUUID()}.png`);
   return new Promise((resolve, reject) => {
@@ -155,13 +165,28 @@ function screencapture(options: string[], what: string): Promise<Buffer> {
         if (err) throw new Error(String(stderr ?? '').trim() || err.message);
         resolve(readFileSync(imgPath));
       } catch (error) {
-        const reason = error instanceof Error ? error.message : String(error);
-        reject(new Error(`Failed to capture ${what}: ${reason}`));
+        reject(error);
       } finally {
         try { unlinkSync(imgPath); } catch { /* never written */ }
       }
     });
   });
+}
+
+/**
+ * What to add to a failed capture's reason where the Screen Recording permission is missing:
+ * screencapture then says only "could not create image from display" (measured in Claude Desktop
+ * on 2026-12-02). Asked only after a failure, since it starts the helper once more; where the
+ * helper cannot tell, nothing is added.
+ */
+async function screenRecordingHint(): Promise<string> {
+  try {
+    if ((await macHelper.query(['screen-access'])).trim() !== 'denied') return '';
+  } catch {
+    return '';
+  }
+  return '. The Screen Recording permission is not granted to the app CoDriver runs in (a terminal, Claude, ...): ' +
+    'enable it in System Settings > Privacy & Security > Screen Recording, then restart that app.';
 }
 
 /**

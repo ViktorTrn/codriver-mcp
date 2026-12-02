@@ -184,6 +184,24 @@ describe('WindowManager', () => {
       });
     });
 
+    describe('windowFrame', () => {
+      // A ref click asks before every click, so it goes to the long-running helper, not a fresh
+      // window list (35 to 80 ms per start)
+      it('should ask the long-running helper where the window lies now', async () => {
+        mockMacRequest.mockResolvedValue('{"x":162,"y":196,"width":640,"height":432}');
+
+        await expect(wm.windowFrame(1902)).resolves.toEqual({ x: 162, y: 196, width: 640, height: 432 });
+        expect(mockMacRequest).toHaveBeenCalledWith('frame 1902');
+        expect(mockQuery).not.toHaveBeenCalled();
+      });
+
+      it('should return null for a window that is not on screen', async () => {
+        mockMacRequest.mockResolvedValue('null');
+
+        await expect(wm.windowFrame(1902)).resolves.toBeNull();
+      });
+    });
+
     describe('focusWindow', () => {
       it('should call osascript to focus window', async () => {
         mockExecSuccess('focused');
@@ -305,6 +323,24 @@ describe('WindowManager', () => {
         expect(mockRequest).not.toHaveBeenCalled();
         // So the next lookup finds it running, unless it failed to start a moment ago
         expect(winHelper.wake).toHaveBeenCalled();
+      });
+    });
+
+    describe('windowFrame', () => {
+      // Its own command, not the window list: the list keeps minimized windows (at -32000) and
+      // those on another virtual desktop (cloaked, still visible to IsWindowVisible)
+      it('should ask the helper for the window by its handle', async () => {
+        mockRequest.mockResolvedValue('{"x":0,"y":0,"width":1920,"height":1040}');
+
+        await expect(wm.windowFrame(2048)).resolves.toEqual({ x: 0, y: 0, width: 1920, height: 1040 });
+        expect(mockRequest).toHaveBeenCalledWith('frame', ['2048']);
+        expect(mockRequest).not.toHaveBeenCalledWith('windows');
+      });
+
+      it('should return null for a window that is not on screen', async () => {
+        mockRequest.mockResolvedValue('null');
+
+        await expect(wm.windowFrame(2048)).resolves.toBeNull();
       });
     });
 

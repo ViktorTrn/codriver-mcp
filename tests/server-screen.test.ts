@@ -15,8 +15,7 @@ vi.mock('../src/modules/window-manager.js', () => ({
 
 vi.mock('../src/modules/accessibility.js', () => ({
   accessibilityReader: {
-    getElementCenter: vi.fn(() => [500, 600]),
-    getElementByRef: vi.fn(() => ({ role: 'button', name: 'OK' })),
+    locateRef: vi.fn(async () => ({ point: [500, 600], element: { role: 'button', name: 'OK' } })),
   },
 }));
 
@@ -25,6 +24,7 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { createServer } from '../src/server.js';
 import { inputController } from '../src/modules/input-controller.js';
 import { screenCapture } from '../src/modules/screen-capture.js';
+import { accessibilityReader } from '../src/modules/accessibility.js';
 
 const client = new Client({ name: 'test', version: '1.0.0' });
 const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
@@ -294,5 +294,75 @@ describe('clicking by image pixels', () => {
     await call('desktop_drag', { image, startRef: 'ref_1', endX: 130, endY: 75 });
 
     expect(inputController.drag).toHaveBeenCalledWith({ startCoordinate: [500, 600], endCoordinate: [903, 510] });
+  });
+});
+
+describe('refs whose window moved', () => {
+  const button = { role: 'button', name: 'A1' };
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it('should click a ref where its window lies now, and pass the note on', async () => {
+    vi.mocked(accessibilityReader.locateRef).mockResolvedValueOnce({
+      point: [451, 581], element: button as never,
+      note: 'The window moved by (-279, 133) since desktop_read_ui; its refs were taken at their new place.',
+    });
+
+    const { text, isError } = await call('desktop_click', { ref: 'ref_1' });
+
+    expect(isError).toBe(false);
+    expect(inputController.click).toHaveBeenCalledWith(expect.objectContaining({ coordinate: [451, 581] }));
+    expect(text).toContain('Clicked left at ref_1 (button "A1") at (451, 581)');
+    expect(text).toContain('moved by (-279, 133)');
+  });
+
+  it('should refuse a ref whose window it cannot reach, without clicking', async () => {
+    vi.mocked(accessibilityReader.locateRef).mockRejectedValueOnce(
+      new Error('The window of ref_1 is no longer on screen (closed, minimized or on another Space).'),
+    );
+
+    const { text, isError } = await call('desktop_click', { ref: 'ref_1' });
+
+    expect(isError).toBe(true);
+    expect(text).toContain('no longer on screen');
+    expect(inputController.click).not.toHaveBeenCalled();
+  });
+
+  it('should drag between refs where their window lies now, and pass the note on', async () => {
+    const note = 'The window moved by (10, 0) since desktop_read_ui; its refs were taken at their new place.';
+    vi.mocked(accessibilityReader.locateRef)
+      .mockResolvedValueOnce({ point: [510, 600], element: button as never, note })
+      .mockResolvedValueOnce({ point: [710, 600], element: button as never, note });
+
+    const { text } = await call('desktop_drag', { startRef: 'ref_1', endRef: 'ref_2' });
+
+    expect(inputController.drag).toHaveBeenCalledWith({ startCoordinate: [510, 600], endCoordinate: [710, 600] });
+    // Both refs lie in the same window: the note once
+    expect(text.split('moved by').length).toBe(2);
+  });
+
+  it('should refuse a drag whose start ref cannot be reached, without dragging', async () => {
+    vi.mocked(accessibilityReader.locateRef).mockRejectedValueOnce(
+      new Error('The window of ref_1 is no longer on screen (closed, minimized or on another Space).'),
+    );
+
+    const { text, isError } = await call('desktop_drag', { startRef: 'ref_1', endX: 10, endY: 10 });
+
+    expect(isError).toBe(true);
+    expect(text).toContain('no longer on screen');
+    expect(inputController.drag).not.toHaveBeenCalled();
+  });
+
+  it('should refuse a drag whose end ref cannot be reached, without dragging', async () => {
+    vi.mocked(accessibilityReader.locateRef)
+      .mockResolvedValueOnce({ point: [500, 600], element: button as never })
+      .mockRejectedValueOnce(new Error('The window of ref_2 changed its size since desktop_read_ui.'));
+
+    const { isError } = await call('desktop_drag', { startRef: 'ref_1', endRef: 'ref_2' });
+
+    expect(isError).toBe(true);
+    expect(inputController.drag).not.toHaveBeenCalled();
   });
 });

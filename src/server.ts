@@ -14,7 +14,7 @@ import { appLauncher } from './modules/app-launcher.js';
 import { ocrEngine } from './modules/ocr-engine.js';
 import { MAX_IMAGE_EDGE, MAX_VISUAL_TOKENS, seenUnresized } from './modules/image-size.js';
 import type { ActivityIndicator } from './modules/activity-indicator.js';
-import type { ActiveWindow, Coordinate, Region, ScreenshotResult } from './types/index.js';
+import type { ActiveWindow, Coordinate, LocatedRef, Region, ScreenshotResult } from './types/index.js';
 
 /** How many screenshots the input tools can still take image pixels of */
 const MAX_SHOTS = 20;
@@ -240,7 +240,9 @@ export function createServer({ indicator }: ServerOptions = {}): McpServer {
       title: 'Desktop Click',
       description:
         'Click at a specific coordinate or on a UI element by ref. ' +
-        'Provide either (x, y) coordinates or a ref from desktop_read_ui/desktop_find.',
+        'Provide either (x, y) coordinates or a ref from desktop_read_ui/desktop_find. ' +
+        'On macOS and Windows a ref follows its window if the window moved since the read; ' +
+        'a window that is no longer on screen or changed its size is refused, so read it again.',
       inputSchema: placedInput({
         x: z.number().optional().describe('X on the desktop, or a pixel of the screenshot named by image. Required if no ref.'),
         y: z.number().optional().describe('Y on the desktop, or a pixel of the screenshot named by image. Required if no ref.'),
@@ -272,17 +274,18 @@ export function createServer({ indicator }: ServerOptions = {}): McpServer {
         return { content: [{ type: 'text' as const, text: conflict }], isError: true };
       }
 
+      /** Says that the ref's window moved since the read, see locateRef */
+      let refNote: string | undefined;
       if (ref) {
-        const center = accessibilityReader.getElementCenter(ref);
-        if (!center) {
-          return {
-            content: [{ type: 'text' as const, text: `Error: Element "${ref}" not found. Run desktop_read_ui first.` }],
-            isError: true,
-          };
+        let located: LocatedRef;
+        try {
+          located = await accessibilityReader.locateRef(ref);
+        } catch (error) {
+          return errorResult(error);
         }
-        [clickX, clickY] = center;
-        const el = accessibilityReader.getElementByRef(ref);
-        targetDesc = `${ref} (${el?.role} "${el?.name}") at (${clickX}, ${clickY})`;
+        [clickX, clickY] = located.point;
+        refNote = located.note;
+        targetDesc = `${ref} (${located.element.role} "${located.element.name}") at (${clickX}, ${clickY})`;
       } else if (x != null && y != null) {
         try {
           [clickX, clickY] = toDesktop(image, x, y);
@@ -308,7 +311,8 @@ export function createServer({ indicator }: ServerOptions = {}): McpServer {
         content: [
           {
             type: 'text' as const,
-            text: `Clicked ${button ?? 'left'} at ${targetDesc}${doubleClick ? ' (double)' : ''}`,
+            text: `Clicked ${button ?? 'left'} at ${targetDesc}${doubleClick ? ' (double)' : ''}` +
+              (refNote ? `\n${refNote}` : ''),
           },
         ],
       };
@@ -330,7 +334,7 @@ export function createServer({ indicator }: ServerOptions = {}): McpServer {
         ref: z
           .string()
           .optional()
-          .describe('Element reference to click first before typing (e.g. "ref_3").'),
+          .describe('Element reference to click first before typing (e.g. "ref_3"); follows a moved window like desktop_click.'),
         slowly: z
           .boolean()
           .optional()
@@ -346,15 +350,16 @@ export function createServer({ indicator }: ServerOptions = {}): McpServer {
     },
     async ({ text, ref, slowly, expectWindow }) => {
       // If ref provided, click the element first to focus it
+      let refNote: string | undefined;
       if (ref) {
-        const center = accessibilityReader.getElementCenter(ref);
-        if (!center) {
-          return {
-            content: [{ type: 'text' as const, text: `Error: Element "${ref}" not found. Run desktop_read_ui first.` }],
-            isError: true,
-          };
+        let located: LocatedRef;
+        try {
+          located = await accessibilityReader.locateRef(ref);
+        } catch (error) {
+          return errorResult(error);
         }
-        await inputController.click({ coordinate: center });
+        refNote = located.note;
+        await inputController.click({ coordinate: located.point });
       }
 
       const { window: before, why } = await lookUpActiveWindow(expectWindow !== undefined);
@@ -382,7 +387,7 @@ export function createServer({ indicator }: ServerOptions = {}): McpServer {
         }
       }
 
-      const notes: string[] = [];
+      const notes: string[] = refNote ? [refNote] : [];
       if (before !== undefined && lastActiveWindow !== undefined && !sameWindow(before, lastActiveWindow)) {
         notes.push(
           `Note: the active window changed since the previous action: ${describeWindow(lastActiveWindow)} -> ${describeWindow(before)}.`,
@@ -708,13 +713,19 @@ export function createServer({ indicator }: ServerOptions = {}): McpServer {
         return { content: [{ type: 'text' as const, text: conflict }], isError: true };
       }
 
+      // Both refs lie in the window of the last read, so a note on its move comes once
+      const refNotes = new Set<string>();
+
       // Resolve start position
       if (startRef) {
-        const center = accessibilityReader.getElementCenter(startRef);
-        if (!center) {
-          return { content: [{ type: 'text' as const, text: `Error: Start element "${startRef}" not found.` }], isError: true };
+        let located: LocatedRef;
+        try {
+          located = await accessibilityReader.locateRef(startRef);
+        } catch (error) {
+          return errorResult(error);
         }
-        [sx, sy] = center;
+        [sx, sy] = located.point;
+        if (located.note) refNotes.add(located.note);
       } else if (startX != null && startY != null) {
         try {
           [sx, sy] = toDesktop(image, startX, startY);
@@ -727,11 +738,14 @@ export function createServer({ indicator }: ServerOptions = {}): McpServer {
 
       // Resolve end position
       if (endRef) {
-        const center = accessibilityReader.getElementCenter(endRef);
-        if (!center) {
-          return { content: [{ type: 'text' as const, text: `Error: End element "${endRef}" not found.` }], isError: true };
+        let located: LocatedRef;
+        try {
+          located = await accessibilityReader.locateRef(endRef);
+        } catch (error) {
+          return errorResult(error);
         }
-        [ex, ey] = center;
+        [ex, ey] = located.point;
+        if (located.note) refNotes.add(located.note);
       } else if (endX != null && endY != null) {
         try {
           [ex, ey] = toDesktop(image, endX, endY);
@@ -748,7 +762,7 @@ export function createServer({ indicator }: ServerOptions = {}): McpServer {
       return {
         content: [{
           type: 'text' as const,
-          text: `Dragged from (${sx},${sy}) to (${ex},${ey})`,
+          text: [`Dragged from (${sx},${sy}) to (${ex},${ey})`, ...refNotes].join('\n'),
         }],
       };
     }

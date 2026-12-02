@@ -50,6 +50,10 @@ public static class CoDriverWinHelper {
     [DllImport("user32.dll")]
     static extern bool IsIconic(IntPtr hWnd);
     [DllImport("user32.dll")]
+    static extern bool IsWindow(IntPtr hWnd);
+    [DllImport("dwmapi.dll")]
+    static extern int DwmGetWindowAttribute(IntPtr hWnd, int attribute, out int value, int size);
+    [DllImport("user32.dll")]
     static extern IntPtr GetWindow(IntPtr hWnd, uint command);
     [DllImport("user32.dll")]
     static extern bool BringWindowToTop(IntPtr hWnd);
@@ -159,6 +163,9 @@ public static class CoDriverWinHelper {
             case "capture":
                 PerMonitorAware();
                 return Capture(Arg(parts, 1), Arg(parts, 2)) ? "captured" : "not found";
+            case "frame":
+                Unaware();
+                return Frame(int.Parse(Arg(parts, 1), CultureInfo.InvariantCulture));
             case "uia":
                 Unaware();
                 return ReadTree(Arg(parts, 1), int.Parse(Arg(parts, 2), CultureInfo.InvariantCulture));
@@ -347,6 +354,22 @@ public static class CoDriverWinHelper {
         return "[" + string.Join(",", entries) + "]";
     }
 
+    const int DWMWA_CLOAKED = 14;
+
+    /// Where a window lies now, as ListWindows gives it, or null where it is not on screen: gone,
+    /// minimized, or cloaked, which windows on another virtual desktop are. ListWindows keeps
+    /// minimized and cloaked windows, both stay visible to IsWindowVisible, so a ref click asks here
+    static string Frame(int handle) {
+        IntPtr hWnd = new IntPtr(handle);
+        if (!IsWindow(hWnd) || !IsWindowVisible(hWnd) || IsIconic(hWnd)) return "null";
+        int cloaked;
+        if (DwmGetWindowAttribute(hWnd, DWMWA_CLOAKED, out cloaked, sizeof(int)) == 0 && cloaked != 0) return "null";
+        RECT rect;
+        if (!GetWindowRect(hWnd, out rect)) return "null";
+        return string.Format(CultureInfo.InvariantCulture, "{{\"x\":{0},\"y\":{1},\"width\":{2},\"height\":{3}}}",
+            rect.Left, rect.Top, rect.Right - rect.Left, rect.Bottom - rect.Top);
+    }
+
     /// The foreground window as listed by ListWindows, or null when that would not list it
     static string ActiveWindow() {
         IntPtr foreground = GetForegroundWindow();
@@ -526,7 +549,13 @@ public static class CoDriverWinHelper {
             if (root == null) return "[]";
         }
         string json = ReadElement(root, 0, maxDepth);
-        return json != null ? "[" + json + "]" : "[]";
+        if (json == null) return "[]";
+        // The window's handle, its ID in the window list, so a ref click can look up where the
+        // window lies now and follow it when it moved
+        int handle = 0;
+        try { handle = root.Current.NativeWindowHandle; } catch { }
+        if (handle != 0) json = "{\"windowId\":" + handle.ToString(CultureInfo.InvariantCulture) + "," + json.Substring(1);
+        return "[" + json + "]";
     }
 
     static string ReadElement(AutomationElement element, int depth, int maxDepth) {

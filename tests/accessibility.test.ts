@@ -16,7 +16,7 @@ vi.mock('../src/modules/mac-helper.js', () => ({
 }));
 
 vi.mock('../src/modules/window-manager.js', () => ({
-  windowManager: { listWindows: vi.fn() },
+  windowManager: { listWindows: vi.fn(), windowFrame: vi.fn() },
 }));
 
 import { execFile } from 'node:child_process';
@@ -30,6 +30,7 @@ const mockExecFile = vi.mocked(execFile);
 const mockRequest = vi.mocked(winHelper.request);
 const mockQuery = vi.mocked(macHelper.query);
 const mockListWindows = vi.mocked(windowManager.listWindows);
+const mockWindowFrame = vi.mocked(windowManager.windowFrame);
 
 /** Answer the Windows helper's uia command with this tree */
 function mockUiaResponse(tree: unknown) {
@@ -389,6 +390,111 @@ describe('AccessibilityReader', () => {
       });
     });
 
+    describe('locateRef', () => {
+      // The Zielscheibe as the helper read it on 2026-12-02: button A1 in a window whose root
+      // carries its window list ID. Viktor then dragged the window from (441, 63) to (162, 196).
+      const board = [{
+        role: 'AXWindow', title: 'CoDriver Zielscheibe', description: null, value: null, enabled: true,
+        position: [441, 63], size: [640, 432], windowId: 1902,
+        children: [{
+          role: 'AXButton', title: null, description: 'A1', value: null, enabled: true,
+          position: [714, 432], size: [32, 32], children: [],
+        }],
+      }];
+      const AT_READ = { x: 441, y: 63, width: 640, height: 432 };
+
+      beforeEach(() => {
+        mockWindowFrame.mockReset();
+        mockMacTree(board);
+      });
+
+      it('should take the element where it was read while its window stays put', async () => {
+        mockWindowFrame.mockResolvedValue(AT_READ);
+        await reader.readUI();
+
+        const located = await reader.locateRef('ref_1');
+
+        expect(located.point).toEqual([730, 448]);
+        expect(located.element.name).toBe('A1');
+        expect(located.note).toBeUndefined();
+        // Once at the read, once before the click
+        expect(mockWindowFrame.mock.calls).toEqual([[1902], [1902]]);
+      });
+
+      it('should follow a window that moved since the read, and say so', async () => {
+        mockWindowFrame.mockResolvedValueOnce(AT_READ).mockResolvedValueOnce({ ...AT_READ, x: 162, y: 196 });
+        await reader.readUI();
+
+        const located = await reader.locateRef('ref_1');
+
+        // Where A1 lay after the move: CoDriver's next read found it at (451, 581)
+        expect(located.point).toEqual([451, 581]);
+        expect(located.note).toContain('moved by (-279, 133)');
+      });
+
+      it('should refuse a window that is no longer on screen', async () => {
+        mockWindowFrame.mockResolvedValueOnce(AT_READ).mockResolvedValueOnce(null);
+        await reader.readUI();
+
+        await expect(reader.locateRef('ref_1')).rejects.toThrow('no longer on screen');
+      });
+
+      it('should refuse a window that changed its size, since its elements may have moved within it', async () => {
+        mockWindowFrame.mockResolvedValueOnce(AT_READ).mockResolvedValueOnce({ ...AT_READ, width: 800 });
+        await reader.readUI();
+
+        await expect(reader.locateRef('ref_1')).rejects.toThrow('changed its size since desktop_read_ui (640x432, now 800x432)');
+      });
+
+      it('should take the element where it was read when the check fails, and say so', async () => {
+        mockWindowFrame.mockResolvedValueOnce(AT_READ).mockRejectedValueOnce(new Error('the helper ended'));
+        await reader.readUI();
+
+        const located = await reader.locateRef('ref_1');
+
+        expect(located.point).toEqual([730, 448]);
+        expect(located.note).toContain('could not be checked (the helper ended)');
+      });
+
+      it('should not check a window whose place was unknown at the read', async () => {
+        mockWindowFrame.mockRejectedValueOnce(new Error('the helper ended'));
+        await reader.readUI();
+
+        const located = await reader.locateRef('ref_1');
+
+        expect(located.point).toEqual([730, 448]);
+        expect(located.note).toBeUndefined();
+        expect(mockWindowFrame).toHaveBeenCalledTimes(1);
+      });
+
+      it('should not check a window without an ID, one the helper could not pair', async () => {
+        mockMacTree([{ ...board[0], windowId: undefined }]);
+        await reader.readUI();
+
+        expect((await reader.locateRef('ref_1')).point).toEqual([730, 448]);
+        expect(mockWindowFrame).not.toHaveBeenCalled();
+      });
+
+      // Its refs are gone, and so must be the window: a stale frame would shift another window's refs
+      it('should forget the window with the next read', async () => {
+        mockWindowFrame.mockResolvedValue(AT_READ);
+        await reader.readUI();
+        mockMacTree([{ ...board[0], windowId: undefined }]);
+        await reader.readUI();
+        mockWindowFrame.mockClear();
+
+        await reader.locateRef('ref_1');
+
+        expect(mockWindowFrame).not.toHaveBeenCalled();
+      });
+
+      it('should refuse a ref it does not know', async () => {
+        await reader.readUI();
+
+        await expect(reader.locateRef('ref_9')).rejects.toThrow('Element "ref_9" not found. Run desktop_read_ui first.');
+      });
+    });
+
     describe('findElements', () => {
       it('should find elements by name', async () => {
         mockMacTree(sampleTreeMacOS);
@@ -671,6 +777,24 @@ describe('AccessibilityReader', () => {
 
     afterEach(() => {
       vi.unstubAllGlobals();
+    });
+
+    describe('locateRef', () => {
+      // The helper gives the root the window's handle, the ID the window list has for it
+      it('should follow a moved window by the handle the helper gives the root', async () => {
+        mockUiaResponse([{ ...sampleTreeWindows[0], windowId: 2048 }]);
+        mockWindowFrame.mockReset();
+        mockWindowFrame
+          .mockResolvedValueOnce({ x: 0, y: 0, width: 1920, height: 1080 })
+          .mockResolvedValueOnce({ x: 100, y: 50, width: 1920, height: 1080 });
+        await reader.readUI();
+        const [x, y] = reader.getElementCenter('ref_1')!;
+
+        const located = await reader.locateRef('ref_1');
+
+        expect(located.point).toEqual([x + 100, y + 50]);
+        expect(mockWindowFrame.mock.calls).toEqual([[2048], [2048]]);
+      });
     });
 
     describe('readUI', () => {

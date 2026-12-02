@@ -354,6 +354,62 @@ describe('ScreenCapture on macOS', () => {
       expect(mockSharpInstance.resize).not.toHaveBeenCalled();
     });
 
+    describe('a capture without the Screen Recording permission', () => {
+      /** The helper's answers: the displays, and whether the app CoDriver runs in may record the screen */
+      function mockHelper(access: string | Error) {
+        mockQuery.mockImplementation(async (args: string[]) => {
+          if (args[0] !== 'screen-access') return DISPLAYS;
+          if (access instanceof Error) throw access;
+          return access;
+        });
+      }
+
+      // Measured in Claude Desktop on 2026-12-02, which had no Screen Recording permission: the
+      // error named only the display
+      it('should name the missing permission and where to grant it', async () => {
+        mockHelper('denied\n');
+        mockScreencapture('could not create image from display');
+
+        const failure = capture.capture();
+
+        await expect(failure).rejects.toThrow('Failed to capture display 0: could not create image from display');
+        await expect(failure).rejects.toThrow('Screen Recording permission is not granted');
+        await expect(failure).rejects.toThrow('Privacy & Security > Screen Recording');
+        expect(mockQuery).toHaveBeenCalledWith(['screen-access']);
+      });
+
+      it('should name it for a window too', async () => {
+        mockHelper('denied\n');
+        mockListWindows.mockResolvedValue([win(1043, 'Tab M. A. - 2.rtf')]);
+        mockScreencapture('could not create image from window');
+
+        await expect(capture.capture({ windowTitle: 'Tab M. A.' })).rejects.toThrow('Screen Recording permission is not granted');
+      });
+
+      it('should give only the reason where the permission is there', async () => {
+        mockHelper('granted\n');
+        mockScreencapture('could not create image from display');
+
+        await expect(capture.capture()).rejects.toThrow(/^Failed to capture display 0: could not create image from display$/);
+      });
+
+      it('should give only the reason where the permission cannot be told', async () => {
+        mockHelper(new Error('CoDriver could not build its macOS helper'));
+        mockScreencapture('could not create image from display');
+
+        await expect(capture.capture()).rejects.toThrow(/^Failed to capture display 0: could not create image from display$/);
+      });
+
+      // The check costs a helper start, so only a failed capture asks
+      it('should not ask when the capture succeeds', async () => {
+        mockHelper('denied\n');
+
+        await capture.capture();
+
+        expect(mockQuery).not.toHaveBeenCalledWith(['screen-access']);
+      });
+    });
+
     it('should list the displays with their bounds in points, indexed as screen expects', async () => {
       await expect(capture.listDisplays()).resolves.toEqual([
         { id: 0, name: 'Built-in Retina Display', x: 0, y: 0, width: 1800, height: 1169 },

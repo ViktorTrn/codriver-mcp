@@ -9,7 +9,9 @@ vi.mock('../src/modules/window-manager.js', () => ({
 }));
 
 vi.mock('../src/modules/accessibility.js', () => ({
-  accessibilityReader: { getElementCenter: vi.fn(() => [500, 600]) },
+  accessibilityReader: {
+    locateRef: vi.fn(async () => ({ point: [500, 600], element: { role: 'text field', name: 'Suche' } })),
+  },
 }));
 
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
@@ -17,6 +19,7 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { createServer } from '../src/server.js';
 import { inputController } from '../src/modules/input-controller.js';
 import { windowManager } from '../src/modules/window-manager.js';
+import { accessibilityReader } from '../src/modules/accessibility.js';
 
 const mockActive = vi.mocked(windowManager.getActiveWindow);
 const DIALOG = { id: 1, title: 'Tastenkürzelbefehl' };
@@ -300,6 +303,42 @@ describe('desktop_type active window check', () => {
 
       expect(text).toBe('Typed: "hello" into "Unbenannt" (TextEdit)');
     });
+  });
+});
+
+describe('desktop_type with a ref', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it('should click the ref where its window lies now, then type, and pass the note on', async () => {
+    const call = await connect();
+    mockActive.mockResolvedValue(DIALOG);
+    vi.mocked(accessibilityReader.locateRef).mockResolvedValueOnce({
+      point: [451, 581], element: { role: 'text field', name: 'Suche' } as never,
+      note: 'The window moved by (-279, 133) since desktop_read_ui; its refs were taken at their new place.',
+    });
+
+    const { text, isError } = await call('desktop_type', { text: 'hello', ref: 'ref_1' });
+
+    expect(isError).toBe(false);
+    expect(inputController.click).toHaveBeenCalledWith({ coordinate: [451, 581] });
+    expect(text).toContain('Clicked ref_1 and typed: "hello"');
+    expect(text).toContain('moved by (-279, 133)');
+  });
+
+  it('should type nothing when the ref\'s window cannot be reached', async () => {
+    const call = await connect();
+    vi.mocked(accessibilityReader.locateRef).mockRejectedValueOnce(
+      new Error('The window of ref_1 is no longer on screen (closed, minimized or on another Space).'),
+    );
+
+    const { text, isError } = await call('desktop_type', { text: 'hello', ref: 'ref_1' });
+
+    expect(isError).toBe(true);
+    expect(text).toContain('no longer on screen');
+    expect(inputController.click).not.toHaveBeenCalled();
+    expect(inputController.type).not.toHaveBeenCalled();
   });
 });
 

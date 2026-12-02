@@ -12,7 +12,7 @@ import { macHelper } from './mac-helper.js';
 import { windowManager } from './window-manager.js';
 import { coverNote, emptyListHint, pickWindow } from './window-match.js';
 import { assertX11, runTool } from './linux.js';
-import type { UIElement, ReadUIOptions, RawUIElement, Region, WindowInfo } from '../types/index.js';
+import type { UIElement, ReadUIOptions, RawUIElement, Region, WindowInfo, WindowFrame, LocatedRef } from '../types/index.js';
 
 /** Large trees take a while; the former per-call PowerShell had the same limit */
 const UIA_TIMEOUT_MS = 60_000;
@@ -64,6 +64,11 @@ export class AccessibilityReader {
   /** Cache of last-read elements by ref ID for click/type interactions */
   private _elementCache = new Map<string, UIElement>();
   private _refCounter = 0;
+  /**
+   * The window of the last read, where its ID in the window list is known, and where it lay
+   * then. Shared like the ref cache.
+   */
+  private _window: { id: number; frame: WindowFrame } | undefined;
 
   /**
    * What the caller of the last named read should know about its window, or undefined; macOS only:
@@ -93,9 +98,13 @@ export class AccessibilityReader {
       throw new Error(`Accessibility reading not implemented for ${process.platform}.`);
     }
 
+    // Where the window lay at the read, so a ref click can follow it when it moves
+    const window = await this.windowOf(rawTree);
+
     // Reset ref counter and cache for each read
     this._refCounter = 0;
     this._elementCache.clear();
+    this._window = window;
 
     const elements = this.assignRefs(rawTree, filter);
     return elements;
@@ -109,13 +118,76 @@ export class AccessibilityReader {
   }
 
   /**
-   * Get the center coordinate of an element by ref.
+   * Get the center coordinate of an element by ref, where the last read found it.
    */
   getElementCenter(ref: string): [number, number] | undefined {
     const el = this._elementCache.get(ref);
     if (!el) return undefined;
     const [x, y, w, h] = el.bounds;
     return [Math.round(x + w / 2), Math.round(y + h / 2)];
+  }
+
+  /**
+   * Where a ref's element lies now: where the last read found it, moved along with its window if
+   * the window moved since. Refuses a window that is no longer on screen or changed its size, since
+   * a click there would reach something else. Where the window's ID is unknown (Linux, or a window
+   * the macOS helper could not pair) the element is taken where it was read, as before.
+   */
+  async locateRef(ref: string): Promise<LocatedRef> {
+    const element = this._elementCache.get(ref);
+    const center = this.getElementCenter(ref);
+    if (!element || !center) throw new Error(`Element "${ref}" not found. Run desktop_read_ui first.`);
+    const window = this._window;
+    if (!window) return { point: center, element };
+
+    let now: WindowFrame | null;
+    try {
+      now = await windowManager.windowFrame(window.id);
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      return {
+        point: center,
+        element,
+        note: `Whether the window moved since desktop_read_ui could not be checked (${reason}); ` +
+          `${ref} was taken where that read found it.`,
+      };
+    }
+    if (!now) {
+      throw new Error(
+        `The window of ${ref} is no longer on screen (closed, minimized, hidden or on another Space), ` +
+        'so a click at its place would reach something else. Bring it back and run desktop_read_ui again.'
+      );
+    }
+    const then = window.frame;
+    if (now.width !== then.width || now.height !== then.height) {
+      throw new Error(
+        `The window of ${ref} changed its size since desktop_read_ui (${then.width}x${then.height}, ` +
+        `now ${now.width}x${now.height}), so its elements may lie elsewhere in it. Run desktop_read_ui again.`
+      );
+    }
+    const dx = now.x - then.x;
+    const dy = now.y - then.y;
+    if (dx === 0 && dy === 0) return { point: center, element };
+    return {
+      point: [center[0] + dx, center[1] + dy],
+      element,
+      note: `The window moved by (${dx}, ${dy}) since desktop_read_ui; its refs were taken at their new place.`,
+    };
+  }
+
+  /**
+   * The window a tree was read from and where it lies, where the helper gave the root its ID. It only
+   * adds information: without it ref clicks go where the read found their elements, as before.
+   */
+  private async windowOf(tree: RawUIElement[]): Promise<{ id: number; frame: WindowFrame } | undefined> {
+    const id = tree[0]?.windowId;
+    if (id === undefined) return undefined;
+    try {
+      const frame = await windowManager.windowFrame(id);
+      return frame ? { id, frame } : undefined;
+    } catch {
+      return undefined;
+    }
   }
 
   // --- macOS: Accessibility API in the Swift helper ---

@@ -486,7 +486,7 @@ describe('scripts/win_helper.cs', () => {
   const source = readFileSync(fileURLToPath(new URL('../scripts/win_helper.cs', import.meta.url)), 'utf8');
 
   // Each command keeps the DPI awareness of the per-call PowerShell script it replaces
-  it.each(['windows', 'active', 'focus', 'uia'])('should run %s DPI-unaware, like a fresh powershell.exe', (command) => {
+  it.each(['windows', 'active', 'focus', 'uia', 'frame'])('should run %s DPI-unaware, like a fresh powershell.exe', (command) => {
     expect(source).toMatch(new RegExp(`case "${command}":\\s*Unaware\\(\\);`));
   });
 
@@ -516,6 +516,23 @@ describe('scripts/win_helper.cs', () => {
   it('should build the environment of a Start menu launch, without inheriting its own', () => {
     expect(source).toMatch(/case "environment":/);
     expect(source).toMatch(/CreateEnvironmentBlock\(out block, token, false\)/);
+  });
+
+  // A ref click looks the window up in the window list by this ID to follow a move; the list
+  // gives a window its handle as (int)hWnd
+  it('should give the tree\'s root the handle the window list has as the window\'s ID', () => {
+    expect(source).toMatch(/handle = root\.Current\.NativeWindowHandle;/);
+    expect(source).toMatch(/"\{\\"windowId\\":" \+ handle\.ToString/);
+    expect(source).toMatch(/hWnd == foreground \? "true" : "false", \(int\)hWnd\)/);
+  });
+
+  // A ref click must not go to the place of a window that is minimized or on another virtual
+  // desktop: both stay in the window list, with IsWindowVisible true
+  it('should not give a frame for a window that is gone, minimized or cloaked', () => {
+    const frame = source.slice(source.indexOf('static string Frame('), source.indexOf('static string Frame(') + 1200);
+    expect(frame).toMatch(/!IsWindow\(hWnd\)/);
+    expect(frame).toMatch(/IsIconic\(hWnd\)/);
+    expect(frame).toMatch(/DwmGetWindowAttribute\(hWnd, DWMWA_CLOAKED/);
   });
 
   it('should press and release every typed character', () => {

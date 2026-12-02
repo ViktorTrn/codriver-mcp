@@ -645,6 +645,18 @@ func activeWindow() throws -> ActiveEntry? {
     return ActiveEntry(id: shown?.id, title: shownTitle(ax: title, listed: shown?.title), processName: processName)
 }
 
+/// `frame <windowId>`: where a window lies now, in whole points as the window list gives them, or
+/// null where it is not on screen (closed, minimized, its app hidden, on another Space). A ref click
+/// compares it with the frame at the read, to follow a window that moved. CoreGraphics answers fresh
+/// in the long-running helper (active pairs windows through it there); only AppKit's NSWorkspace
+/// keeps a stale state without a run loop, and this does not touch it.
+func frameJSON(_ id: CGWindowID) -> String {
+    guard let info = (CGWindowListCopyWindowInfo([.optionIncludingWindow], id) as? [[String: Any]])?.first,
+          (info[kCGWindowIsOnscreen as String] as? Bool) == true else { return "null" }
+    let bounds = wholeBounds(info)
+    return "{\"x\":\(bounds.x),\"y\":\(bounds.y),\"width\":\(bounds.width),\"height\":\(bounds.height)}"
+}
+
 /// `active`: the window with the keyboard focus as JSON, or null
 func activeJSON() throws -> String {
     guard let entry = try activeWindow() else { return "null" }
@@ -802,10 +814,22 @@ func uiTreeJSON(depth: Int, target: TreeTarget) throws -> String {
 
     let budget = TreeBudget()
     var tree = readElement(root, depth: 0, maxDepth: depth, budget: budget)
-    // A window the helper chose itself: the caller cannot know where it lies
-    if let owner, let placed = placement(of: root, app: owner) {
-        tree?.onScreen = placed.onScreen
-        tree?.windowId = placed.windowId
+    // The window's ID in the window list, so a ref click can look up where the window lies now
+    switch target {
+    case .focused:
+        // Paired with the app's on-screen windows as active pairs it; none where that fails
+        var pid: pid_t = 0
+        AXUIElementGetPid(root, &pid)
+        let title = attribute(root, kAXTitleAttribute) as? String ?? ""
+        tree?.windowId = (try? onScreenWindow(of: root, title: title, pid: pid))?.id
+    case .window(let id):
+        tree?.windowId = Int(id)
+    case .app:
+        // A window the helper chose itself: the caller cannot know where it lies
+        if let owner, let placed = placement(of: root, app: owner) {
+            tree?.onScreen = placed.onScreen
+            tree?.windowId = placed.windowId
+        }
     }
     if budget.truncated {
         FileHandle.standardError.write(Data("mac_helper: tree truncated, not all elements are included\n".utf8))
@@ -1011,7 +1035,7 @@ func oneLine(_ text: String) -> String {
     text.components(separatedBy: CharacterSet(charactersIn: "\r\n\u{2028}\u{2029}")).joined(separator: " ")
 }
 
-/// Run one command of the long-running helper; returns the answer of a question (active), nil for events
+/// Run one command of the long-running helper; returns the answer of a question (active, frame), nil for events
 func run(_ line: String) throws -> String? {
     let parts = line.split(separator: " ")
     switch parts.first {
@@ -1034,6 +1058,9 @@ func run(_ line: String) throws -> String? {
         try key(try integer(parts, 1, as: CGKeyCode.self),
                 flags: CGEventFlags(rawValue: try integer(parts, 2, as: UInt64.self)),
                 repeat: try integer(parts, 3, as: Int.self))
+    case "frame":
+        guard parts.count == 2 else { throw CommandError(reason: "frame needs <windowId>") }
+        return frameJSON(try integer(parts, 1, as: CGWindowID.self))
     case "release":
         guard parts.count == 2 else { throw CommandError(reason: "release needs <flags>") }
         release(CGEventFlags(rawValue: try integer(parts, 1, as: UInt64.self)), at: .cgSessionEventTap)
@@ -1072,6 +1099,10 @@ if let query = arguments.first {
         print(activate(arguments[1]))
     case ("displays", 1):
         print(displaysJSON())
+    case ("screen-access", 1):
+        // Whether the app CoDriver runs in may record the screen; asks nothing, unlike
+        // CGRequestScreenCaptureAccess, which would put up the system's dialog
+        print(CGPreflightScreenCaptureAccess() ? "granted" : "denied")
     case ("ui", 2), ("ui", 3), ("ui", 4):
         runTreeQuery(arguments)
     case ("selftest", 1):
@@ -1079,7 +1110,7 @@ if let query = arguments.first {
         print(failures.isEmpty ? "ok" : failures.joined(separator: "\n"))
         exit(failures.isEmpty ? 0 : 1)
     default:
-        FileHandle.standardError.write(Data("usage: mac_helper [windows | active | displays | activate <name> | ui <depth> [<windowId> | app <name>] | selftest]\n".utf8))
+        FileHandle.standardError.write(Data("usage: mac_helper [windows | active | displays | screen-access | activate <name> | ui <depth> [<windowId> | app <name>] | selftest]\n".utf8))
         exit(2)
     }
     exit(0)

@@ -28,6 +28,9 @@ export interface WindowInfo {
   isVisible?: boolean;
 }
 
+/** Where a window lies, in the units of the window list */
+export type WindowFrame = Pick<WindowInfo, 'x' | 'y' | 'width' | 'height'>;
+
 /** The window that currently receives keyboard input */
 export interface ActiveWindow {
   /** Absent on macOS where the focused window could not be paired with an on-screen window */
@@ -128,6 +131,14 @@ export interface UIElement {
   children?: UIElement[];
 }
 
+/** Where a ref's element lies now, see AccessibilityReader.locateRef */
+export interface LocatedRef {
+  point: Coordinate;
+  element: UIElement;
+  /** Says that the window moved since the read, or that this could not be checked */
+  note?: string;
+}
+
 /** Options for reading the accessibility tree */
 export interface ReadUIOptions {
   windowTitle?: string;
@@ -157,6 +168,9 @@ export interface RawUIElement {
   children: RawUIElement[];
   /** macOS, root of a window read by app name: whether it is on screen (the helper's placement) */
   onScreen?: boolean;
-  /** macOS, the same root when on screen: its CoreGraphics window ID */
+  /**
+   * Root, where the helper can tell: the window's ID in the window list (macOS: CoreGraphics
+   * window ID, Windows: window handle). A ref click looks the window up by it to follow a move.
+   */
   windowId?: number;
 }
