@@ -3,8 +3,8 @@
  * Windows: runs CoDriver's C# helper (scripts/win_helper.cs) in one long-running, hidden
  * Windows PowerShell, compiled once by Add-Type when the server starts.
  *
- * Window list, active window, focus, monitors, screenshots and UI Automation go to it as one
- * command per line over stdin, one answer per line back. A window list takes about 15 ms there,
+ * Window list, active window, focus, monitors, screenshots, UI Automation, the cursor and typed
+ * text go to it as one command per line over stdin, one answer per line back. A window list takes about 15 ms there,
  * where a fresh PowerShell per call cost about 0.7 s (measured on Windows 11), because every
  * call started powershell.exe (0.17 s) and compiled its C# again.
  */

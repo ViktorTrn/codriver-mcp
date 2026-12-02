@@ -115,9 +115,10 @@ describe('InputController', () => {
     });
   });
 
-  describe('type', () => {
+  // On macOS robotjs posts a key-down and a key-up per character
+  describe('type (macOS - robotjs)', () => {
     beforeEach(() => {
-      vi.stubGlobal('process', { ...process, platform: 'win32' });
+      vi.stubGlobal('process', { ...process, platform: 'darwin' });
     });
 
     afterEach(() => {
@@ -136,6 +137,50 @@ describe('InputController', () => {
       expect(robot.typeString).toHaveBeenCalledTimes(2);
       expect(robot.typeString).toHaveBeenCalledWith('H');
       expect(robot.typeString).toHaveBeenCalledWith('i');
+    });
+  });
+
+  // robotjs's typeString sends key-downs only on Windows, so every character after the first came
+  // as an auto-repeat (measured on Windows 11), and a program that ignores repeated keys took
+  // "AppData" as "ApData" (AutoCAD MEP). The helper presses and releases each character.
+  describe('type (Windows - helper)', () => {
+    beforeEach(() => {
+      vi.stubGlobal('process', { ...process, platform: 'win32' });
+      mockWinRequest.mockResolvedValue('typed');
+    });
+
+    afterEach(() => {
+      vi.unstubAllGlobals();
+    });
+
+    it('should type text with the helper, not with robotjs', async () => {
+      await controller.type({ text: 'AppData' });
+
+      expect(mockWinRequest).toHaveBeenCalledWith('type', ['AppData', '0'], expect.any(Number));
+      expect(robot.typeString).not.toHaveBeenCalled();
+    });
+
+    it('should have the helper pause between characters when typing slowly', async () => {
+      await controller.type({ text: 'Hi', slowly: true });
+
+      expect(mockWinRequest).toHaveBeenCalledWith('type', ['Hi', '50'], expect.any(Number));
+      expect(robot.typeString).not.toHaveBeenCalled();
+    });
+
+    it('should give the helper time for every character', async () => {
+      await controller.type({ text: 'x'.repeat(1000), slowly: true });
+
+      expect(mockWinRequest.mock.calls[0]![2]).toBeGreaterThan(1000 * 50);
+    });
+
+    // The helper may have typed part of the text: robotjs would type all of it again
+    it('should report a failure of the helper without typing again with robotjs', async () => {
+      mockWinRequest.mockRejectedValue(
+        new Error('CoDriver: typed 3 of 7 characters, then SendInput failed with Windows error 5'),
+      );
+
+      await expect(controller.type({ text: 'AppData' })).rejects.toThrow('typed 3 of 7 characters');
+      expect(robot.typeString).not.toHaveBeenCalled();
     });
   });
 

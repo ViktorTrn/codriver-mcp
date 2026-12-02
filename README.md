@@ -28,7 +28,7 @@ CoDriver is an MCP server that gives Claude control over any desktop application
 | Platform | Status | Mouse/Keyboard | Window Mgmt | Accessibility | Screenshots | OCR |
 |----------|--------|---------------|-------------|---------------|-------------|-----|
 | **macOS** | Supported | Swift/CGEvent + robotjs | Swift/CoreGraphics | Swift helper, Accessibility API | `screencapture` | tesseract.js |
-| **Windows** | Supported | robotjs, cursor via Win32 `SetCursorPos` | PowerShell + Win32 P/Invoke | PowerShell + UI Automation | PowerShell + GDI | tesseract.js |
+| **Windows** | Supported | robotjs, cursor via Win32 `SetCursorPos`, text via `SendInput` | PowerShell + Win32 P/Invoke | PowerShell + UI Automation | PowerShell + GDI | tesseract.js |
 | **Linux (X11)** | Supported | robotjs (XTest), xdotool for text | wmctrl + xdotool + xwininfo/xprop | AT-SPI via pyatspi | screenshot-desktop (ImageMagick) | tesseract.js |
 | Linux (Wayland) | Not supported | - | - | - | - | - |
 
@@ -265,6 +265,10 @@ reaches whatever lies on top, so the result then names the windows in front that
 the window to the front with `desktop_windows` before clicking into it. On Windows and Linux it is
 cut out of its monitor, so a window covering it shows; focus it first with `desktop_windows`.
 
+On Windows `desktop_type` sends each character as a Unicode key press and release from CoDriver's
+helper. robotjs presses without releasing there, so programs that ignore repeated keys dropped the
+second of two equal letters ("AppData" arrived as "ApData" in AutoCAD MEP).
+
 ## Key Combinations
 
 | Input | Action |
@@ -312,7 +316,7 @@ CoDriver MCP Server (Node.js/TypeScript)
   |
   +-- Modules
         +-- ScreenCapture       screencapture (macOS) | C# helper, GDI (Windows) | screenshot-desktop (Linux), sharp
-        +-- InputController     Swift/CGEvent (macOS) | robotjs (Windows, Linux) + C# helper for the cursor (Windows) + xdotool for text (Linux)
+        +-- InputController     Swift/CGEvent (macOS) | robotjs (Windows, Linux) + C# helper for the cursor and text (Windows) + xdotool for text (Linux)
         +-- WindowManager       Swift/CoreGraphics (macOS) | C# helper, Win32 (Windows) | wmctrl+xdotool (Linux)
         +-- AccessibilityReader Swift helper, AX API (macOS) | C# helper, UIA (Windows) | pyatspi helper (Linux)
         +-- AppLauncher         AppleScript (macOS) | PowerShell (Windows) | gtk-launch+pgrep+wmctrl (Linux)
@@ -327,7 +331,7 @@ CoDriver MCP Server (Node.js/TypeScript)
 | MCP SDK | @modelcontextprotocol/sdk v1.32 | same | same |
 | Screenshots | `screencapture` (system tool) + sharp | GDI in `scripts/win_helper.cs`, compiled by PowerShell at start (no helper exe, antivirus-safe) + sharp | screenshot-desktop (ImageMagick `import`, xrandr) + sharp |
 | Mouse Input | Swift/CGEvent | @jitsi/robotjs, cursor via `SetCursorPos` | @jitsi/robotjs (XTest) |
-| Keyboard Input | @jitsi/robotjs | same | @jitsi/robotjs for keys, `xdotool type` for text |
+| Keyboard Input | @jitsi/robotjs | @jitsi/robotjs for keys, `SendInput` in the C# helper for text | @jitsi/robotjs for keys, `xdotool type` for text |
 | Accessibility | Accessibility API (AXUIElement) in the same Swift helper | UI Automation (System.Windows.Automation) in the same C# helper | AT-SPI via `scripts/atspi_tree.py` (pyatspi) |
 | Window Management | Swift/CoreGraphics | Win32 P/Invoke in the same C# helper | wmctrl, xdotool, xwininfo, xprop |
 | App Launcher | AppleScript / osascript | PowerShell (Start-Process / Stop-Process) | gtk-launch, pgrep, wmctrl |

@@ -1,4 +1,5 @@
-// Windows: CoDriver's long-running helper for windows, monitors, screenshots and UI Automation.
+// Windows: CoDriver's long-running helper for windows, monitors, screenshots, UI Automation, the
+// cursor and typed text.
 //
 // Started once per server by win-helper.ts in a hidden Windows PowerShell, which compiles this
 // file with Add-Type (C# 5, .NET Framework). Before it, every call started a new PowerShell and
@@ -64,6 +65,8 @@ public static class CoDriverWinHelper {
     static extern bool SetCursorPos(int x, int y);
     [DllImport("user32.dll", SetLastError = true)]
     static extern bool GetCursorPos(out POINT point);
+    [DllImport("user32.dll", SetLastError = true)]
+    static extern uint SendInput(uint count, INPUT[] inputs, int size);
 
     delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
     delegate bool MonitorEnumProc(IntPtr monitor, IntPtr hdc, ref RECT bounds, IntPtr data);
@@ -73,6 +76,19 @@ public static class CoDriverWinHelper {
 
     [StructLayout(LayoutKind.Sequential)]
     struct POINT { public int X, Y; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct KEYBDINPUT { public ushort Vk; public ushort Scan; public uint Flags; public uint Time; public IntPtr ExtraInfo; }
+
+    // Not sent; the union's largest member, which gives INPUT the size SendInput checks
+    [StructLayout(LayoutKind.Sequential)]
+    struct MOUSEINPUT { public int Dx, Dy; public uint MouseData, Flags, Time; public IntPtr ExtraInfo; }
+
+    [StructLayout(LayoutKind.Explicit)]
+    struct INPUTUNION { [FieldOffset(0)] public MOUSEINPUT Mouse; [FieldOffset(0)] public KEYBDINPUT Keyboard; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct INPUT { public uint Type; public INPUTUNION Data; }
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
     struct MONITORINFOEX {
@@ -87,6 +103,9 @@ public static class CoDriverWinHelper {
     const uint MONITORINFOF_PRIMARY = 1;
     const uint GA_ROOTOWNER = 3;
     const int SW_RESTORE = 9;
+    const uint INPUT_KEYBOARD = 1;
+    const uint KEYEVENTF_KEYUP = 2;
+    const uint KEYEVENTF_UNICODE = 4;
     static readonly IntPtr DPI_UNAWARE = new IntPtr(-1);
     static readonly IntPtr DPI_PER_MONITOR_AWARE = new IntPtr(-3);
     static readonly IntPtr DPI_PER_MONITOR_AWARE_V2 = new IntPtr(-4);
@@ -135,6 +154,8 @@ public static class CoDriverWinHelper {
                 PerMonitorAware();
                 return Move(int.Parse(Arg(parts, 1), CultureInfo.InvariantCulture),
                     int.Parse(Arg(parts, 2), CultureInfo.InvariantCulture));
+            case "type":
+                return TypeText(Arg(parts, 1), int.Parse(Arg(parts, 2), CultureInfo.InvariantCulture));
             default:
                 throw new ProtocolException("unknown command " + parts[0]);
         }
@@ -184,6 +205,52 @@ public static class CoDriverWinHelper {
             throw new InvalidOperationException("the cursor went to (" + at.X + ", " + at.Y + ") instead");
         }
         return "moved";
+    }
+
+    // --- Keyboard ---
+
+    /// Type text as Unicode key events, each character pressed and released, pausing delayMs
+    /// between characters. robotjs's typeString presses without releasing, so Windows marked every
+    /// character after the first as an auto-repeat (bit 30 of lParam, measured on Windows 11), and
+    /// a program that ignores repeated keys dropped the second of two equal letters: AutoCAD MEP
+    /// took "AppData" as "ApData".
+    static string TypeText(string text, int delayMs) {
+        int size = Marshal.SizeOf(typeof(INPUT));
+        int done = 0;
+        while (done < text.Length) {
+            // A surrogate pair goes in one call, so a pause never splits a character
+            int units = char.IsSurrogatePair(text, done) ? 2 : 1;
+            var inputs = new INPUT[2 * units];
+            for (int i = 0; i < units; i++) {
+                inputs[2 * i] = UnicodeKey(text[done + i], false);
+                inputs[2 * i + 1] = UnicodeKey(text[done + i], true);
+            }
+            if (SendInput((uint)inputs.Length, inputs, size) != inputs.Length) {
+                // The input desktop is not ours, for one (a locked screen)
+                throw new InvalidOperationException("typed " + Characters(text, done) + " of " + Characters(text, text.Length)
+                    + " characters, then SendInput failed with Windows error " + Marshal.GetLastWin32Error());
+            }
+            done += units;
+            if (delayMs > 0 && done < text.Length) Thread.Sleep(delayMs);
+        }
+        return "typed";
+    }
+
+    static INPUT UnicodeKey(char unit, bool up) {
+        var input = new INPUT();
+        input.Type = INPUT_KEYBOARD;
+        input.Data.Keyboard.Scan = unit;
+        input.Data.Keyboard.Flags = up ? KEYEVENTF_UNICODE | KEYEVENTF_KEYUP : KEYEVENTF_UNICODE;
+        return input;
+    }
+
+    /// Characters in text[0..end), a surrogate pair counted once
+    static int Characters(string text, int end) {
+        int count = 0;
+        for (int i = 0; i < end; i++) {
+            if (!char.IsLowSurrogate(text[i]) || i == 0 || !char.IsHighSurrogate(text[i - 1])) count++;
+        }
+        return count;
     }
 
     // --- Windows ---

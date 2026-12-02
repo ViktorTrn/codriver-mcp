@@ -4,8 +4,9 @@
  *        broken on Sequoia), robotjs on Windows and Linux (X11, via the XTest extension); on
  *        Windows the C# helper puts the cursor (win-helper.ts), because robotjs lands one pixel short
  * Keyboard: robotjs (cross-platform); text on Linux is typed with xdotool, because robotjs
- *        assumes a US keyboard layout there; arrow keys on macOS go through the Swift
- *        helper, because robotjs leaves out the device flags that system shortcuts check
+ *        assumes a US keyboard layout there, and on Windows by the C# helper, because robotjs
+ *        never releases the characters it types there; arrow keys on macOS go through the
+ *        Swift helper, because robotjs leaves out the device flags that system shortcuts check
  */
 
 import robot from '@jitsi/robotjs';
@@ -103,6 +104,9 @@ const MAC_FLAGGED_KEYS: Record<string, { keyCode: number; flags: number }> = {
 /** A cursor move takes well under a millisecond in the helper */
 const WIN_MOVE_TIMEOUT_MS = 2_000;
 
+/** Pause between characters when typing slowly */
+const SLOW_TYPING_DELAY_MS = 50;
+
 const MAC_MODIFIER_FLAGS: Record<string, number> = {
   control: CG_FLAG.control,
   shift: CG_FLAG.shift,
@@ -161,14 +165,30 @@ export class InputController {
 
     if (process.platform === 'linux') {
       await this.typeLinux(text, slowly);
+    } else if (process.platform === 'win32') {
+      await this.typeWindows(text, slowly);
     } else if (slowly) {
       for (const char of text) {
         robot.typeString(char);
-        await sleep(50);
+        await sleep(SLOW_TYPING_DELAY_MS);
       }
     } else {
       robot.typeString(text);
     }
+  }
+
+  /**
+   * robotjs presses the characters it types on Windows without releasing them, so Windows marks
+   * every one after the first as an auto-repeat, and a program that ignores repeated keys drops
+   * the second of two equal letters (AutoCAD MEP took "AppData" as "ApData"). The helper presses
+   * and releases each one. Unlike a cursor move this waits for the helper and never falls back to
+   * robotjs: robotjs would mistype, and after a failure partway it would type the text twice.
+   */
+  private async typeWindows(text: string, slowly: boolean): Promise<void> {
+    const delayMs = slowly ? SLOW_TYPING_DELAY_MS : 0;
+    // A character takes well under a millisecond in the helper, plus its pause
+    const timeout = 10_000 + text.length * (delayMs + 1) * 2;
+    await winHelper.request('type', [text, String(delayMs)], timeout);
   }
 
   /**

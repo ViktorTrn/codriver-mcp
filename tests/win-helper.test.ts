@@ -498,4 +498,12 @@ describe('scripts/win_helper.cs', () => {
   it('should put the cursor per-monitor DPI aware, in the coordinates of the screenshots', () => {
     expect(source).toMatch(/case "move":\s*PerMonitorAware\(\);/);
   });
+
+  // robotjs pressed without releasing, so Windows marked every character after the first as an
+  // auto-repeat; checked live with a test window, this only checks that both events are sent
+  it('should press and release every typed character', () => {
+    expect(source).toMatch(/UnicodeKey\([^)]*false\)/);
+    expect(source).toMatch(/UnicodeKey\([^)]*true\)/);
+    expect(source).toMatch(/KEYEVENTF_UNICODE \| KEYEVENTF_KEYUP/);
+  });
 });
