@@ -21,7 +21,7 @@
 |---------|---------|---------|
 | @nut-tree/nut-js | ^4.2 | Mouse, Keyboard, Screen, Window automation |
 | screenshot-desktop | ^1.15 | Fast desktop screenshots |
-| sharp | ^0.33 | Image processing (resize, compress, crop) |
+| sharp | ^0.35.6 | Image processing (resize, compress, crop) |
 
 ## Accessibility (Phase 2)
 

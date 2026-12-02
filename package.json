@@ -40,7 +40,7 @@
     "@modelcontextprotocol/sdk": "^1.26.0",
     "express": "^5.2.1",
     "screenshot-desktop": "^1.15.0",
-    "sharp": "^0.33.0",
+    "sharp": "^0.35.6",
     "tesseract.js": "^7.0.0",
     "zod": "^3.24.0"
   },
