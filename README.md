@@ -28,7 +28,7 @@ CoDriver is an MCP server that gives Claude control over any desktop application
 | Platform | Status | Mouse/Keyboard | Window Mgmt | Accessibility | Screenshots | OCR |
 |----------|--------|---------------|-------------|---------------|-------------|-----|
 | **macOS** | Supported | Swift/CGEvent + robotjs | Swift/CoreGraphics | Swift helper, Accessibility API | `screencapture` | tesseract.js |
-| **Windows** | Supported | robotjs | PowerShell + Win32 P/Invoke | PowerShell + UI Automation | PowerShell + GDI | tesseract.js |
+| **Windows** | Supported | robotjs, cursor via Win32 `SetCursorPos` | PowerShell + Win32 P/Invoke | PowerShell + UI Automation | PowerShell + GDI | tesseract.js |
 | **Linux (X11)** | Supported | robotjs (XTest), xdotool for text | wmctrl + xdotool + xwininfo/xprop | AT-SPI via pyatspi | screenshot-desktop (ImageMagick) | tesseract.js |
 | Linux (Wayland) | Not supported | - | - | - | - | - |
 
@@ -248,10 +248,17 @@ the former `screen` parameter of the input tools, which took pixels of an unscal
 call that still passes `screen` is refused rather than clicking at the bare x/y.
 
 Without `scale` a window or screen comes at one pixel per desktop unit, which is half the pixels of
-a Retina display, and at most 1568 pixels on its long edge. Claude models before Opus 4.7 resize
-larger images before they see them (later ones above 2576 pixels), and pixels read off a resized
-image would not match. A 4K monitor therefore comes as 1568x882 pixels, where small text is hard
-to read; capture a window, or pass `scale: 1` to get every captured pixel.
+a Retina display, and no larger than every Claude model sees it as it is. Models before Opus 4.7
+resize an image before they see it if an edge is longer than 1568 pixels or it has more than 1568
+visual tokens, patches of 28x28 pixels (from Opus 4.7: 2576 pixels and 4784 tokens), and pixels
+read off a resized image would not match. For screens the token budget is what counts: a 4K or
+1920x1080 monitor comes as 1456x819 pixels, the size the API itself would resize it to, where small
+text is hard to read. Capture a window, or pass `scale: 1` to get every captured pixel; an image
+that models would see resized gets no image ID.
+
+On Windows the cursor is put on the converted point by CoDriver's helper (`SetCursorPos`), because
+robotjs lands one pixel short there. A drag still moves with robotjs, as input: a cursor that was
+only put somewhere did not start a drag-and-drop.
 
 On macOS the window is taken by its window ID, so windows on top of it do not show. A click still
 reaches whatever lies on top, so the result then names the windows in front that overlap it; bring
@@ -305,7 +312,7 @@ CoDriver MCP Server (Node.js/TypeScript)
   |
   +-- Modules
         +-- ScreenCapture       screencapture (macOS) | C# helper, GDI (Windows) | screenshot-desktop (Linux), sharp
-        +-- InputController     Swift/CGEvent (macOS) | robotjs (Windows, Linux) + xdotool for text (Linux)
+        +-- InputController     Swift/CGEvent (macOS) | robotjs (Windows, Linux) + C# helper for the cursor (Windows) + xdotool for text (Linux)
         +-- WindowManager       Swift/CoreGraphics (macOS) | C# helper, Win32 (Windows) | wmctrl+xdotool (Linux)
         +-- AccessibilityReader Swift helper, AX API (macOS) | C# helper, UIA (Windows) | pyatspi helper (Linux)
         +-- AppLauncher         AppleScript (macOS) | PowerShell (Windows) | gtk-launch+pgrep+wmctrl (Linux)
@@ -317,9 +324,9 @@ CoDriver MCP Server (Node.js/TypeScript)
 | Component | macOS | Windows | Linux (X11) |
 |-----------|-------|---------|-------------|
 | Runtime | Node.js 22 or 24 LTS, TypeScript 5.7+ strict | same | same |
-| MCP SDK | @modelcontextprotocol/sdk v1.26 | same | same |
+| MCP SDK | @modelcontextprotocol/sdk v1.32 | same | same |
 | Screenshots | `screencapture` (system tool) + sharp | GDI in `scripts/win_helper.cs`, compiled by PowerShell at start (no helper exe, antivirus-safe) + sharp | screenshot-desktop (ImageMagick `import`, xrandr) + sharp |
-| Mouse Input | Swift/CGEvent | @jitsi/robotjs | @jitsi/robotjs (XTest) |
+| Mouse Input | Swift/CGEvent | @jitsi/robotjs, cursor via `SetCursorPos` | @jitsi/robotjs (XTest) |
 | Keyboard Input | @jitsi/robotjs | same | @jitsi/robotjs for keys, `xdotool type` for text |
 | Accessibility | Accessibility API (AXUIElement) in the same Swift helper | UI Automation (System.Windows.Automation) in the same C# helper | AT-SPI via `scripts/atspi_tree.py` (pyatspi) |
 | Window Management | Swift/CoreGraphics | Win32 P/Invoke in the same C# helper | wmctrl, xdotool, xwininfo, xprop |

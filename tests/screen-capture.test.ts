@@ -81,6 +81,13 @@ describe('ScreenCapture', () => {
     expect(mockSharpInstance.resize).toHaveBeenCalledWith(960, 540);
   });
 
+  // A thin strip at scale 0.1 would round to 0 pixels, which sharp refuses
+  it('should keep at least one pixel per side when scaling down', async () => {
+    await capture.capture({ region: [0, 0, 400, 4], scale: 0.1 });
+
+    expect(mockSharpInstance.resize).toHaveBeenCalledWith(40, 1);
+  });
+
   it('should crop to region', async () => {
     await capture.capture({ region: [100, 200, 400, 300] });
 

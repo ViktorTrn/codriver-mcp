@@ -23,14 +23,8 @@ import { coverNote, pickWindow, windowsTitled } from './window-match.js';
 import { winHelper } from './win-helper.js';
 import { macHelper } from './mac-helper.js';
 import { assertX11 } from './linux.js';
+import { fitSize } from './image-size.js';
 import type { ScreenshotOptions, ScreenshotResult, DisplayInfo, Region, WindowInfo } from '../types/index.js';
-
-/**
- * Longest edge of a screenshot (window or screen) without an explicit scale. Claude models before
- * Opus 4.7 resize larger images (later ones at 2576), and the click conversion holds only for the
- * image as delivered.
- */
-const MAX_IMAGE_EDGE = 1568;
 
 /** A 4K PNG takes about 0.2 s in the helper; leave room for a slow disk or antivirus scan */
 const CAPTURE_TIMEOUT_MS = 30_000;
@@ -276,7 +270,8 @@ export class ScreenCapture {
         if (primary) frame = rect(primary);
       }
 
-      const imgPath = join(tmpdir(), `codriver_screenshot_${Date.now()}.png`);
+      // Tool calls can run in parallel; a name from the clock repeats within a millisecond
+      const imgPath = join(tmpdir(), `codriver_screenshot_${randomUUID()}.png`);
       let captured = false;
       try {
         await captureWindows(imgPath, deviceName);
@@ -363,21 +358,20 @@ export class ScreenCapture {
     }
 
     // A window or screen whose place is known comes at one pixel per desktop unit, so image pixels
-    // add straight onto its position, and at most MAX_IMAGE_EDGE pixels long, unless a scale was
-    // asked for
-    let scale = options.scale ?? 1.0;
-    if (options.scale === undefined && area && width > 0 && height > 0) {
-      const pixelsPerUnit = width / area[2];
-      scale = Math.min(1, 1 / pixelsPerUnit, MAX_IMAGE_EDGE / Math.max(width, height));
+    // add straight onto its position, and no larger than every model sees it unresized (fitSize),
+    // unless a scale was asked for
+    let size: [number, number] | undefined;
+    if (width > 0 && height > 0) {
+      if (options.scale === undefined && area) {
+        size = fitSize(width, height, Math.min(1, area[2] / width));
+      } else if (options.scale !== undefined && options.scale < 1) {
+        // At least one pixel per side: a thin strip would round to none, which sharp refuses
+        size = [Math.max(1, Math.round(width * options.scale)), Math.max(1, Math.round(height * options.scale))];
+      }
     }
-
-    // Scale down if requested
-    if (scale < 1.0) {
-      const newWidth = Math.round(width * scale);
-      const newHeight = Math.round(height * scale);
-      image = image.resize(newWidth, newHeight);
-      width = newWidth;
-      height = newHeight;
+    if (size && (size[0] !== width || size[1] !== height)) {
+      image = image.resize(size[0], size[1]);
+      [width, height] = size;
     }
 
     // Output format: PNG (lossless) or JPEG (compressed, smaller for remote)

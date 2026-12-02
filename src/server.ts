@@ -12,6 +12,7 @@ import { windowManager } from './modules/window-manager.js';
 import { accessibilityReader } from './modules/accessibility.js';
 import { appLauncher } from './modules/app-launcher.js';
 import { ocrEngine } from './modules/ocr-engine.js';
+import { MAX_IMAGE_EDGE, MAX_VISUAL_TOKENS, seenUnresized } from './modules/image-size.js';
 import type { ActivityIndicator } from './modules/activity-indicator.js';
 import type { ActiveWindow, Coordinate, Region, ScreenshotResult } from './types/index.js';
 
@@ -83,17 +84,18 @@ export function createServer({ indicator }: ServerOptions = {}): McpServer {
   // Active window after the previous input action: undefined = not known, null = none active.
   // desktop_type compares against it to notice focus that moved without CoDriver's doing.
   let lastActiveWindow: ActiveWindow | null | undefined;
-  /** Why the last lookup of the active window failed, for the refusal of expectWindow */
-  let lookupError = '';
 
   // Screenshots whose desktop area is known, by image ID, so that the input tools can take pixels
   // of the image a model sees and CoDriver converts them, whatever their scale
   const shots = new Map<string, { area: Region; width: number; height: number }>();
   let shotCount = 0;
 
-  /** Keep a screenshot's geometry under a new image ID; none where its place is not known */
+  /**
+   * Keep a screenshot's geometry under a new image ID; none where its place is not known, or where
+   * a model may see the image resized (an explicit scale), so pixels read off it would not match
+   */
   function rememberShot({ area, width, height }: ScreenshotResult): string | undefined {
-    if (!area || width <= 0 || height <= 0) return undefined;
+    if (!area || width <= 0 || height <= 0 || !seenUnresized(width, height)) return undefined;
     const id = `shot_${++shotCount}`;
     shots.set(id, { area, width, height });
     // A model clicks into an image it has just seen; the oldest IDs go
@@ -135,16 +137,18 @@ export function createServer({ indicator }: ServerOptions = {}): McpServer {
   }
 
   /**
-   * Active window, or undefined if it cannot be determined (lookupError says why); never fails the
-   * calling tool. required: wait for the answer (expectWindow depends on it). Otherwise the lookup
-   * only adds information, so on Windows and macOS it is skipped unless the helper can answer at once.
+   * Active window, or undefined if it cannot be determined, with the reason in why (returned, not
+   * kept: tool calls can run in parallel); never fails the calling tool. required: wait for the
+   * answer (expectWindow depends on it). Otherwise the lookup only adds information, so on Windows
+   * and macOS it is skipped unless the helper can answer at once.
    */
-  async function lookUpActiveWindow(required = false): Promise<ActiveWindow | null | undefined> {
+  async function lookUpActiveWindow(
+    required = false,
+  ): Promise<{ window: ActiveWindow | null | undefined; why?: string }> {
     try {
-      return await windowManager.getActiveWindow({ ifIdle: !required });
+      return { window: await windowManager.getActiveWindow({ ifIdle: !required }) };
     } catch (error) {
-      lookupError = error instanceof Error ? error.message : String(error);
-      return undefined;
+      return { window: undefined, why: error instanceof Error ? error.message : String(error) };
     }
   }
 
@@ -153,7 +157,7 @@ export function createServer({ indicator }: ServerOptions = {}): McpServer {
    * on Linux, one command of the long-running helper on Windows and macOS.
    */
   async function rememberActiveWindow(): Promise<void> {
-    lastActiveWindow = await lookUpActiveWindow();
+    lastActiveWindow = (await lookUpActiveWindow()).window;
   }
 
   // === Phase 1: Core Tools ===
@@ -185,8 +189,9 @@ export function createServer({ indicator }: ServerOptions = {}): McpServer {
           .optional()
           .describe(
             'Scale factor 0.1-1.0 applied to the captured pixels. Default: one pixel per desktop unit ' +
-            '(half the pixels of a Retina display) and at most 1568 pixels long, a size models see without ' +
-            'resizing; pass 1.0 for every pixel.'
+            '(half the pixels of a Retina display), but no larger than models see without resizing (a 4K ' +
+            'screen comes as 1456x819); pass 1.0 for every pixel. An image that models would see resized ' +
+            'gets no image ID.'
           ),
         format: z
           .enum(['png', 'jpeg'])
@@ -352,13 +357,13 @@ export function createServer({ indicator }: ServerOptions = {}): McpServer {
         await inputController.click({ coordinate: center });
       }
 
-      const before = await lookUpActiveWindow(expectWindow !== undefined);
+      const { window: before, why } = await lookUpActiveWindow(expectWindow !== undefined);
 
       if (expectWindow !== undefined) {
         const title = before?.title;
         if (title === undefined || !title.toLowerCase().includes(expectWindow.toLowerCase())) {
           const actual =
-            before === undefined ? `the active window could not be determined (${lookupError})`
+            before === undefined ? `the active window could not be determined (${why})`
             : before === null ? 'no window is active'
             : `the active window is ${describeWindow(before)}`;
           return {
@@ -377,7 +382,7 @@ export function createServer({ indicator }: ServerOptions = {}): McpServer {
 
       await inputController.type({ text, slowly: slowly ?? false });
 
-      const after = await lookUpActiveWindow();
+      const { window: after } = await lookUpActiveWindow();
       if (before !== undefined && after !== undefined && !sameWindow(before, after)) {
         notes.push(
           `Warning: the active window changed while typing: ${describeWindow(before)} -> ${describeWindow(after)}. ` +
@@ -867,6 +872,11 @@ function describeScreenshot({ width, height, window, area, note }: ScreenshotRes
       text +=
         ` To click into it, pass image: "${imageId}" with x/y as pixels of this image ` +
         'to desktop_click, desktop_scroll or desktop_drag; CoDriver converts them.';
+    } else if (!seenUnresized(width, height)) {
+      text +=
+        ` No image ID: models before Claude Opus 4.7 see an image of ${width}x${height} resized (above ` +
+        `${MAX_IMAGE_EDGE} pixels per edge or ${MAX_VISUAL_TOKENS} visual tokens of 28x28 pixels), and pixels ` +
+        'read off it would miss. For an image to click into, leave scale unset.';
     }
     text += ` In desktop coordinates, image pixel (px, py) is at (${term(x, w / width, 'px')}, ${term(y, h / height, 'py')}).`;
   }

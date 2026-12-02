@@ -116,8 +116,20 @@ describe('ScreenCapture on Windows', () => {
       await capture.capture();
 
       expect(mockRequest).toHaveBeenCalledWith(
-        'capture', [expect.stringMatching(/codriver_screenshot_\d+\.png$/), ''], expect.any(Number));
+        'capture', [expect.stringMatching(/codriver_screenshot_[0-9a-f-]{36}\.png$/), ''], expect.any(Number));
       expect(mockExecFile).not.toHaveBeenCalled();
+    });
+
+    // Tool calls can run in parallel: a name from the clock could be the same for two captures
+    // in one millisecond, and one would read or remove the other's file
+    it('should give parallel captures files of their own', async () => {
+      mockHelper();
+
+      await Promise.all([capture.capture(), capture.capture()]);
+
+      const paths = mockRequest.mock.calls.filter(([command]) => command === 'capture').map(([, args]) => args![0]);
+      expect(paths).toHaveLength(2);
+      expect(paths[0]).not.toBe(paths[1]);
     });
 
     it('should neither write nor compile helper files', async () => {
@@ -199,14 +211,14 @@ describe('ScreenCapture on Windows', () => {
       expect(captureCall().device).toBe('\\\\.\\DISPLAY2');
     });
 
-    it('should keep a maximized 4K window within 1568 pixels and leave smaller ones as they are', async () => {
+    it('should fit a maximized 4K window as the API would (1456x819) and leave smaller ones as they are', async () => {
       mockHelper();
       mockListWindows.mockResolvedValue([win('Maximized', 0, 0, 3840, 2160)]);
       mockSharpInstance.metadata.mockResolvedValueOnce({ width: 3840, height: 2160 });
 
       const result = await capture.capture({ windowTitle: 'Maximized' });
 
-      expect(mockSharpInstance.resize).toHaveBeenCalledWith(1568, 882);
+      expect(mockSharpInstance.resize).toHaveBeenCalledWith(1456, 819);
       expect(result.area).toEqual([0, 0, 3840, 2160]);
 
       mockSharpInstance.resize.mockClear();
@@ -350,14 +362,14 @@ describe('ScreenCapture on Windows', () => {
   });
 
   describe('whole screen like a window', () => {
-    it('should say where the primary display lies, the one at (0, 0), and fit a 4K one to 1568 pixels', async () => {
+    it('should say where the primary display lies, the one at (0, 0), and fit a 4K one to 1456x819', async () => {
       mockHelper();
       mockSharpInstance.metadata.mockResolvedValueOnce({ width: 3840, height: 2160 });
 
       const result = await capture.capture();
 
       expect(result.area).toEqual([0, 0, 3840, 2160]);
-      expect(mockSharpInstance.resize).toHaveBeenCalledWith(1568, 882);
+      expect(mockSharpInstance.resize).toHaveBeenCalledWith(1456, 819);
     });
 
     it('should say where a display chosen by index lies, also left of the primary one', async () => {

@@ -192,6 +192,22 @@ describe('desktop_type active window check', () => {
       expect(text).toContain('the active window could not be determined (xdotool is not installed)');
       expect(inputController.type).not.toHaveBeenCalled();
     });
+
+    // Tool calls can run in parallel: the reason must be the one of the call's own lookup
+    it('should name the reason of its own failed lookup when two calls fail at once', async () => {
+      const call = await connect();
+      const lookups: Array<(error: Error) => void> = [];
+      mockActive.mockImplementation(() => new Promise((_, reject) => lookups.push(reject)));
+
+      const first = call('desktop_type', { text: 'a', expectWindow: 'Tastenkürzel' });
+      const second = call('desktop_type', { text: 'b', expectWindow: 'Tastenkürzel' });
+      await vi.waitFor(() => expect(lookups).toHaveLength(2));
+      lookups[0]!(new Error('first reason'));
+      lookups[1]!(new Error('second reason'));
+
+      expect((await first).text).toContain('could not be determined (first reason)');
+      expect((await second).text).toContain('could not be determined (second reason)');
+    });
   });
 
   // macOS names the app, and a window that the window list does not show comes without an ID

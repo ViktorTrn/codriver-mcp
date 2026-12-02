@@ -150,14 +150,14 @@ describe('ScreenCapture on macOS', () => {
         expect([result.width, result.height]).toEqual([586, 488]);
       });
 
-      it('should keep a large window within 1568 pixels, which models see unresized', async () => {
+      it('should keep a large window within 1568 pixels and 1568 visual tokens, which models see unresized', async () => {
         // A maximized window of 1800x1066 points comes as 3600x2132 pixels
         mockListWindows.mockResolvedValue([win(71, 'page.tsx — MASY', 'Code', 0, 39, 1800, 1066)]);
         mockSharpInstance.metadata.mockResolvedValueOnce({ width: 3600, height: 2132 });
 
         const result = await capture.capture({ windowTitle: 'page.tsx' });
 
-        expect(mockSharpInstance.resize).toHaveBeenCalledWith(1568, 929);
+        expect(mockSharpInstance.resize).toHaveBeenCalledWith(1419, 840);
         expect(result.area).toEqual([0, 39, 1800, 1066]);
       });
 
@@ -313,12 +313,12 @@ describe('ScreenCapture on macOS', () => {
       expect(result.window).toBeUndefined();
     });
 
-    it('should fit it like a window: one pixel per point, at most 1568 pixels long', async () => {
+    it('should fit it like a window: one pixel per point, at most what models see unresized', async () => {
       mockSharpInstance.metadata.mockResolvedValueOnce({ width: 3600, height: 2338 });
 
       await capture.capture();
 
-      expect(mockSharpInstance.resize).toHaveBeenCalledWith(1568, 1018);
+      expect(mockSharpInstance.resize).toHaveBeenCalledWith(1372, 891);
     });
 
     it('should keep every pixel with scale 1', async () => {

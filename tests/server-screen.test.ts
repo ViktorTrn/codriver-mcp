@@ -183,6 +183,27 @@ describe('clicking by image pixels', () => {
     expect(await shoot({ width: 1920, height: 1080 })).toBeUndefined();
   });
 
+  // A 4K screen at scale 1: models before Claude Opus 4.7 see it resized (to 1456x819), so pixels
+  // read off it would land 2.6 times too close to the top left corner
+  it('should name none for an image that models see resized, and say why', async () => {
+    vi.mocked(screenCapture.capture).mockResolvedValue({
+      data: 'AAAA', mimeType: 'image/png', width: 3840, height: 2160, area: [0, 0, 3840, 2160],
+    });
+
+    const answer = await client.callTool({ name: 'desktop_screenshot', arguments: { scale: 1 } });
+    const text = (answer.content as Array<{ text?: string }>)[1]!.text!;
+
+    expect(text).not.toMatch(/shot_\d+/);
+    expect(text).toContain('No image ID: models before Claude Opus 4.7 see an image of 3840x2160 resized');
+    expect(text).toContain('leave scale unset');
+  });
+
+  // 1568x882 keeps the edge limit, but its 1792 visual tokens are above the budget of 1568
+  it('should name none for an image within 1568 pixels but above the visual token budget', async () => {
+    expect(await shoot({ width: 1568, height: 882, area: [0, 0, 3840, 2160] })).toBeUndefined();
+    expect(await shoot({ width: 1456, height: 819, area: [0, 0, 3840, 2160] })).toMatch(/^shot_\d+$/);
+  });
+
   it('should click the desktop point an image pixel shows', async () => {
     const image = await shoot(settings);
 
@@ -236,22 +257,22 @@ describe('clicking by image pixels', () => {
   });
 
   it('should map the last pixel of an image with more pixels than desktop units inside its area', async () => {
-    // A Retina display at scale 1: 3600x2338 pixels over 1800x1169 points
-    const image = await shoot({ width: 3600, height: 2338, area: [0, 0, 1800, 1169] });
+    // A Retina window at scale 1: 1200x800 pixels over 600x400 points
+    const image = await shoot({ width: 1200, height: 800, area: [0, 0, 600, 400] });
 
-    await call('desktop_click', { image, x: 3599, y: 2337 });
+    await call('desktop_click', { image, x: 1199, y: 799 });
 
-    expect(inputController.click).toHaveBeenCalledWith(expect.objectContaining({ coordinate: [1799, 1168] }));
+    expect(inputController.click).toHaveBeenCalledWith(expect.objectContaining({ coordinate: [599, 399] }));
   });
 
   it('should keep both edges of a shrunk image left of the primary monitor inside it', async () => {
-    // A 4K monitor at (-3840, -97), fitted to 1568x882
-    const image = await shoot({ width: 1568, height: 882, area: [-3840, -97, 3840, 2160] });
+    // A 4K monitor at (-3840, -97), fitted to 1456x819
+    const image = await shoot({ width: 1456, height: 819, area: [-3840, -97, 3840, 2160] });
 
     await call('desktop_click', { image, x: 0, y: 0 });
-    await call('desktop_click', { image, x: 1567, y: 881 });
-    // A fraction stays in its pixel; taken as it is, 1567.9 would reach x = 0 on the primary monitor
-    await call('desktop_click', { image, x: 1567.9, y: 881.9 });
+    await call('desktop_click', { image, x: 1455, y: 818 });
+    // A fraction stays in its pixel; taken as it is, 1455.9 would reach x = 0 on the primary monitor
+    await call('desktop_click', { image, x: 1455.9, y: 818.9 });
 
     expect(inputController.click).toHaveBeenNthCalledWith(1, expect.objectContaining({ coordinate: [-3839, -96] }));
     expect(inputController.click).toHaveBeenNthCalledWith(2, expect.objectContaining({ coordinate: [-2, 2061] }));

@@ -1,7 +1,8 @@
 /**
  * InputController Module
  * Mouse: CGEvent on macOS through the Swift helper (mac-helper.ts; robotjs moveMouse is
- *        broken on Sequoia), robotjs on Windows and Linux (X11, via the XTest extension)
+ *        broken on Sequoia), robotjs on Windows and Linux (X11, via the XTest extension); on
+ *        Windows the C# helper puts the cursor (win-helper.ts), because robotjs lands one pixel short
  * Keyboard: robotjs (cross-platform); text on Linux is typed with xdotool, because robotjs
  *        assumes a US keyboard layout there; arrow keys on macOS go through the Swift
  *        helper, because robotjs leaves out the device flags that system shortcuts check
@@ -10,6 +11,7 @@
 import robot from '@jitsi/robotjs';
 import { assertX11, runToolWithInput } from './linux.js';
 import { macHelper } from './mac-helper.js';
+import { winHelper } from './win-helper.js';
 import type { ClickOptions, TypeOptions, KeyOptions, ScrollOptions, DragOptions } from '../types/index.js';
 
 // Map user-friendly key names to robotjs key names
@@ -98,6 +100,9 @@ const MAC_FLAGGED_KEYS: Record<string, { keyCode: number; flags: number }> = {
   up: { keyCode: 126, flags: CG_FLAG.numericPad | CG_FLAG.secondaryFn },
 };
 
+/** A cursor move takes well under a millisecond in the helper */
+const WIN_MOVE_TIMEOUT_MS = 2_000;
+
 const MAC_MODIFIER_FLAGS: Record<string, number> = {
   control: CG_FLAG.control,
   shift: CG_FLAG.shift,
@@ -138,7 +143,7 @@ export class InputController {
     if (process.platform === 'darwin') {
       await this.clickMacOS(x, y, button, doubleClick);
     } else {
-      robot.moveMouse(x, y);
+      await this.moveTo(x, y);
       if (doubleClick) {
         robot.mouseClick(button, true);
       } else {
@@ -225,10 +230,7 @@ export class InputController {
     } else if (process.platform === 'linux') {
       await this.dragLinux(sx, sy, ex, ey);
     } else {
-      robot.moveMouse(sx, sy);
-      robot.mouseToggle('down');
-      robot.dragMouse(ex, ey);
-      robot.mouseToggle('up');
+      await this.dragWindows(sx, sy, ex, ey);
     }
   }
 
@@ -246,13 +248,59 @@ export class InputController {
     } else {
       // robotjs maps a positive x to wheel button 6 (left) on X11, the opposite of Windows
       const horizontal = process.platform === 'linux' ? -amount : amount;
-      robot.moveMouse(x, y);
+      await this.moveTo(x, y);
       switch (direction) {
         case 'up': robot.scrollMouse(0, amount); break;
         case 'down': robot.scrollMouse(0, -amount); break;
         case 'left': robot.scrollMouse(-horizontal, 0); break;
         case 'right': robot.scrollMouse(horizontal, 0); break;
       }
+    }
+  }
+
+  /**
+   * Put the cursor on x/y. Windows: robotjs moves it with SendInput's coordinates normalized to
+   * 0..65535, which Windows maps back one pixel short (moveMouse(1450, 1125) clicked at
+   * (1449, 1124), measured on Windows 11), so the helper puts it with SetCursorPos, exactly. As
+   * with the active-window lookups, only while the helper is idle: input must not wait for a
+   * helper start or a long UI Automation read, and then lands one pixel short as before.
+   */
+  private async moveTo(x: number, y: number): Promise<void> {
+    if (process.platform === 'win32') {
+      if (!winHelper.isIdle()) {
+        winHelper.wake();
+      } else {
+        try {
+          // The desktop pixel a fraction lies in
+          await winHelper.request('move', [String(Math.floor(x)), String(Math.floor(y))], WIN_MOVE_TIMEOUT_MS);
+          return;
+        } catch (error) {
+          // A point on no monitor, a cursor confined by a program (ClipCursor), no access to the
+          // input desktop: robotjs behaves as it did before the helper
+          console.error(`${error instanceof Error ? error.message : String(error)} Moving the cursor with robotjs.`);
+        }
+      }
+    }
+    robot.moveMouse(x, y);
+  }
+
+  // --- Windows implementation ---
+
+  /**
+   * Drag with robotjs's move as input: a cursor put by SetCursorPos alone did not start a
+   * drag-and-drop in a WinForms drag source (measured on Windows 11), robotjs's did. The helper
+   * puts the cursor on the start and corrects the last pixel of robotjs's move before release:
+   * the drop came at (1900, 900) instead of (1899, 899).
+   */
+  private async dragWindows(sx: number, sy: number, ex: number, ey: number): Promise<void> {
+    await this.moveTo(sx, sy);
+    robot.mouseToggle('down');
+    try {
+      robot.dragMouse(ex, ey);
+      await this.moveTo(ex, ey);
+    } finally {
+      // Never leave the button held down, even if a step fails
+      robot.mouseToggle('up');
     }
   }
 

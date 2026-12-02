@@ -10,7 +10,8 @@
 //
 // Each command runs with the DPI awareness its former PowerShell script had: window list, active
 // window, focus and UI Automation unaware (the default of a fresh powershell.exe), monitors and
-// capture per-monitor aware, so bounds are physical pixels like the input coordinates.
+// capture per-monitor aware, so bounds are physical pixels like the input coordinates. move, new
+// with the helper, is per-monitor aware too: it takes the coordinates of the screenshots.
 
 using System;
 using System.Collections.Generic;
@@ -59,12 +60,19 @@ public static class CoDriverWinHelper {
     static extern bool EnumDisplayMonitors(IntPtr hdc, IntPtr clip, MonitorEnumProc proc, IntPtr data);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     static extern bool GetMonitorInfo(IntPtr monitor, ref MONITORINFOEX info);
+    [DllImport("user32.dll", SetLastError = true)]
+    static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32.dll", SetLastError = true)]
+    static extern bool GetCursorPos(out POINT point);
 
     delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
     delegate bool MonitorEnumProc(IntPtr monitor, IntPtr hdc, ref RECT bounds, IntPtr data);
 
     [StructLayout(LayoutKind.Sequential)]
     struct RECT { public int Left, Top, Right, Bottom; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct POINT { public int X, Y; }
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
     struct MONITORINFOEX {
@@ -123,6 +131,10 @@ public static class CoDriverWinHelper {
             case "uia":
                 Unaware();
                 return ReadTree(Arg(parts, 1), int.Parse(Arg(parts, 2), CultureInfo.InvariantCulture));
+            case "move":
+                PerMonitorAware();
+                return Move(int.Parse(Arg(parts, 1), CultureInfo.InvariantCulture),
+                    int.Parse(Arg(parts, 2), CultureInfo.InvariantCulture));
             default:
                 throw new ProtocolException("unknown command " + parts[0]);
         }
@@ -154,6 +166,24 @@ public static class CoDriverWinHelper {
             if (SetThreadDpiAwarenessContext(DPI_PER_MONITOR_AWARE) != IntPtr.Zero) return;
         } catch (EntryPointNotFoundException) { }
         SetProcessDPIAware();
+    }
+
+    // --- Cursor ---
+
+    /// Put the cursor on a desktop pixel. robotjs moves it with SendInput's coordinates normalized
+    /// to 0..65535 over the virtual desktop, which Windows maps back one pixel short on this
+    /// desktop: robotjs's moveMouse(0, 0) put the cursor at (-1, 0) (measured on Windows 11).
+    static string Move(int x, int y) {
+        if (!SetCursorPos(x, y)) {
+            // No access to the input desktop, for one (locked screen, an elevated prompt)
+            throw new InvalidOperationException("SetCursorPos failed with Windows error " + Marshal.GetLastWin32Error());
+        }
+        POINT at;
+        if (GetCursorPos(out at) && (at.X != x || at.Y != y)) {
+            // A program can confine the cursor (ClipCursor)
+            throw new InvalidOperationException("the cursor went to (" + at.X + ", " + at.Y + ") instead");
+        }
+        return "moved";
     }
 
     // --- Windows ---

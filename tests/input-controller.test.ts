@@ -35,15 +35,23 @@ vi.mock('../src/modules/mac-helper.js', () => ({
   macHelper: { send: vi.fn(async () => {}) },
 }));
 
+// Windows puts the cursor with the long-running C# helper; its own tests are in win-helper.test.ts
+vi.mock('../src/modules/win-helper.js', () => ({
+  winHelper: { isIdle: vi.fn(() => true), wake: vi.fn(), request: vi.fn(async () => 'moved') },
+}));
+
 import robot from '@jitsi/robotjs';
 import { execFile, spawn } from 'node:child_process';
 import { InputController } from '../src/modules/input-controller.js';
 import { macHelper } from '../src/modules/mac-helper.js';
+import { winHelper } from '../src/modules/win-helper.js';
 import { stubLinux } from './helpers/linux.js';
 
 const mockExecFile = vi.mocked(execFile);
 const mockSpawn = vi.mocked(spawn);
 const mockSend = vi.mocked(macHelper.send);
+const mockWinRequest = vi.mocked(winHelper.request);
+const mockWinIdle = vi.mocked(winHelper.isIdle);
 
 /** Fake process started via spawn: records its stdin and ends with the given outcome */
 function mockSpawnOutcome(outcome: { code?: number; stderr?: string; error?: Error } = {}) {
@@ -344,58 +352,94 @@ describe('InputController', () => {
     });
   });
 
-  describe('click (Windows - robotjs)', () => {
+  // robotjs moves the cursor with SendInput's normalized coordinates, which Windows maps back one
+  // pixel short: moveMouse(1450, 1125) clicked at (1449, 1124) (measured on Windows 11). The
+  // helper puts it with SetCursorPos, exactly; robotjs still presses the buttons.
+  describe('click (Windows - helper + robotjs)', () => {
     beforeEach(() => {
       vi.stubGlobal('process', { ...process, platform: 'win32' });
+      mockWinIdle.mockReturnValue(true);
+      mockWinRequest.mockResolvedValue('moved');
     });
 
     afterEach(() => {
       vi.unstubAllGlobals();
     });
 
-    it('should use robotjs for left click on Windows', async () => {
+    it('should put the cursor with the helper, then click with robotjs', async () => {
       await controller.click({ coordinate: [100, 200] });
 
-      expect(robot.moveMouse).toHaveBeenCalledWith(100, 200);
+      expect(mockWinRequest).toHaveBeenCalledWith('move', ['100', '200'], expect.any(Number));
+      expect(robot.moveMouse).not.toHaveBeenCalled();
       expect(robot.mouseClick).toHaveBeenCalledWith('left');
+      expect(mockWinRequest.mock.invocationCallOrder[0]).toBeLessThan(vi.mocked(robot.mouseClick).mock.invocationCallOrder[0]!);
       expect(mockExecFile).not.toHaveBeenCalled();
     });
 
-    it('should use robotjs for right click on Windows', async () => {
+    it('should right-click and double-click where the helper put the cursor', async () => {
       await controller.click({ coordinate: [50, 75], button: 'right' });
-
-      expect(robot.moveMouse).toHaveBeenCalledWith(50, 75);
-      expect(robot.mouseClick).toHaveBeenCalledWith('right');
-    });
-
-    it('should handle double-click on Windows', async () => {
       await controller.click({ coordinate: [300, 400], doubleClick: true });
 
-      expect(robot.moveMouse).toHaveBeenCalledWith(300, 400);
-      expect(robot.mouseClick).toHaveBeenCalledWith('left', true);
+      expect(mockWinRequest.mock.calls.map((call) => call[1])).toEqual([['50', '75'], ['300', '400']]);
+      expect(vi.mocked(robot.mouseClick).mock.calls).toEqual([['right'], ['left', true]]);
+    });
+
+    it('should take the desktop pixel a fractional coordinate lies in', async () => {
+      await controller.click({ coordinate: [100.7, -200.2] });
+
+      expect(mockWinRequest).toHaveBeenCalledWith('move', ['100', '-201'], expect.any(Number));
+    });
+
+    // As with the active-window lookups: a click must not wait for a helper start or a long
+    // UI Automation read; it lands one pixel short then, as before the helper
+    it('should move with robotjs while the helper is not idle, and start it in the background', async () => {
+      mockWinIdle.mockReturnValue(false);
+
+      await controller.click({ coordinate: [100, 200] });
+
+      expect(mockWinRequest).not.toHaveBeenCalled();
+      expect(winHelper.wake).toHaveBeenCalled();
+      expect(robot.moveMouse).toHaveBeenCalledWith(100, 200);
+      expect(robot.mouseClick).toHaveBeenCalledWith('left');
+    });
+
+    // A point on no monitor, or a cursor confined by a program (ClipCursor): the helper says
+    // where the cursor went instead
+    it('should still click, moved by robotjs, when the helper cannot put the cursor', async () => {
+      mockWinRequest.mockRejectedValue(new Error('CoDriver: the cursor went to (3840, 1930) instead'));
+      const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+      await controller.click({ coordinate: [-2000, 2159] });
+
+      expect(robot.moveMouse).toHaveBeenCalledWith(-2000, 2159);
+      expect(robot.mouseClick).toHaveBeenCalledWith('left');
+      expect(log).toHaveBeenCalledWith(expect.stringContaining('the cursor went to (3840, 1930) instead'));
+      log.mockRestore();
     });
   });
 
-  describe('scroll (Windows - robotjs)', () => {
+  describe('scroll (Windows - helper + robotjs)', () => {
     beforeEach(() => {
       vi.stubGlobal('process', { ...process, platform: 'win32' });
+      mockWinIdle.mockReturnValue(true);
+      mockWinRequest.mockResolvedValue('moved');
     });
 
     afterEach(() => {
       vi.unstubAllGlobals();
     });
 
-    it('should scroll down via robotjs on Windows', async () => {
+    it('should scroll down at the point the helper put the cursor on', async () => {
       await controller.scroll({ coordinate: [500, 500], direction: 'down', amount: 3 });
 
-      expect(robot.moveMouse).toHaveBeenCalledWith(500, 500);
+      expect(mockWinRequest).toHaveBeenCalledWith('move', ['500', '500'], expect.any(Number));
+      expect(robot.moveMouse).not.toHaveBeenCalled();
       expect(robot.scrollMouse).toHaveBeenCalledWith(0, -3);
     });
 
     it('should scroll up via robotjs on Windows', async () => {
       await controller.scroll({ coordinate: [100, 100], direction: 'up', amount: 5 });
 
-      expect(robot.moveMouse).toHaveBeenCalledWith(100, 100);
       expect(robot.scrollMouse).toHaveBeenCalledWith(0, 5);
     });
 
@@ -412,25 +456,56 @@ describe('InputController', () => {
     });
   });
 
-  describe('drag (Windows - robotjs)', () => {
+  describe('drag (Windows - helper + robotjs)', () => {
     beforeEach(() => {
       vi.stubGlobal('process', { ...process, platform: 'win32' });
+      mockWinIdle.mockReturnValue(true);
+      mockWinRequest.mockResolvedValue('moved');
     });
 
     afterEach(() => {
       vi.unstubAllGlobals();
     });
 
-    it('should drag via robotjs on Windows', async () => {
-      await controller.drag({
-        startCoordinate: [100, 200],
-        endCoordinate: [300, 400],
+    // Measured with a WinForms drag source: the cursor put by SetCursorPos alone did not start a
+    // drag-and-drop; robotjs's move as input did, and the helper then corrects its last pixel, so
+    // the drop came at (1900, 900) instead of (1899, 899)
+    it('should drag with robotjs as input, from and to the pixels the helper puts the cursor on', async () => {
+      const order: string[] = [];
+      mockWinRequest.mockImplementation(async (_command, args) => {
+        order.push(`helper ${args!.join(' ')}`);
+        return 'moved';
+      });
+      vi.mocked(robot.mouseToggle).mockImplementation((state) => { order.push(`button ${state}`); });
+      vi.mocked(robot.dragMouse).mockImplementation((x, y) => { order.push(`robotjs ${x} ${y}`); });
+
+      await controller.drag({ startCoordinate: [100, 200], endCoordinate: [300, 400] });
+
+      expect(order).toEqual(['helper 100 200', 'button down', 'robotjs 300 400', 'helper 300 400', 'button up']);
+      expect(robot.moveMouse).not.toHaveBeenCalled();
+      vi.mocked(robot.mouseToggle).mockReset();
+      vi.mocked(robot.dragMouse).mockReset();
+    });
+
+    it('should drag with robotjs alone while the helper is not idle', async () => {
+      mockWinIdle.mockReturnValue(false);
+
+      await controller.drag({ startCoordinate: [100, 200], endCoordinate: [300, 400] });
+
+      expect(mockWinRequest).not.toHaveBeenCalled();
+      expect(robot.moveMouse).toHaveBeenCalledWith(100, 200);
+      expect(robot.dragMouse).toHaveBeenCalledWith(300, 400);
+      expect(vi.mocked(robot.mouseToggle).mock.calls).toEqual([['down'], ['up']]);
+    });
+
+    it('should release the button even if the drag fails', async () => {
+      vi.mocked(robot.dragMouse).mockImplementationOnce(() => {
+        throw new Error('SendInput failed');
       });
 
-      expect(robot.moveMouse).toHaveBeenCalledWith(100, 200);
-      expect(robot.mouseToggle).toHaveBeenCalledWith('down');
-      expect(robot.dragMouse).toHaveBeenCalledWith(300, 400);
-      expect(robot.mouseToggle).toHaveBeenCalledWith('up');
+      await expect(controller.drag({ startCoordinate: [100, 200], endCoordinate: [300, 400] })).rejects.toThrow('SendInput failed');
+
+      expect(robot.mouseToggle).toHaveBeenLastCalledWith('up');
     });
   });
 

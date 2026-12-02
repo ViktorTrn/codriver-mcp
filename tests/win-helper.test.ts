@@ -493,4 +493,9 @@ describe('scripts/win_helper.cs', () => {
   it.each(['monitors', 'capture'])('should run %s per-monitor DPI aware, like the former capture', (command) => {
     expect(source).toMatch(new RegExp(`case "${command}":\\s*PerMonitorAware\\(\\);`));
   });
+
+  // A screen screenshot's pixels are physical, and so are the clicks converted from them
+  it('should put the cursor per-monitor DPI aware, in the coordinates of the screenshots', () => {
+    expect(source).toMatch(/case "move":\s*PerMonitorAware\(\);/);
+  });
 });

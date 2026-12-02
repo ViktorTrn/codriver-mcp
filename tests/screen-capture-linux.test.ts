@@ -80,7 +80,7 @@ describe('ScreenCapture on Linux', () => {
   });
 
   describe('capture', () => {
-    it('should capture the primary output by default, fitted to 1568 pixels like a window', async () => {
+    it('should capture the primary output by default, fitted like a window to a size models see unresized', async () => {
       // The primary output listed second, so taking the first one would fail
       mockListDisplays.mockResolvedValue([
         { id: 'HDMI-1', name: 'HDMI-1', width: 2560, height: 1440, offsetX: 0, offsetY: 0, primary: false },
@@ -91,8 +91,8 @@ describe('ScreenCapture on Linux', () => {
 
       expect(mockScreenshot).toHaveBeenCalledWith({ format: 'png' });
       expect(result.area).toEqual([2560, 0, 1920, 1080]);
-      expect(mockSharpInstance.resize).toHaveBeenCalledWith(1568, 882);
-      expect([result.width, result.height]).toEqual([1568, 882]);
+      expect(mockSharpInstance.resize).toHaveBeenCalledWith(1456, 819);
+      expect([result.width, result.height]).toEqual([1456, 819]);
       expect(result.mimeType).toBe('image/png');
     });
 
