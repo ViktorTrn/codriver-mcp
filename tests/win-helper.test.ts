@@ -501,6 +501,23 @@ describe('scripts/win_helper.cs', () => {
 
   // robotjs pressed without releasing, so Windows marked every character after the first as an
   // auto-repeat; checked live with a test window, this only checks that both events are sent
+  // A dialog's owner: the window it belongs to, which expectWindow likely names. Through the
+  // owner chain: GetAncestor(GA_ROOTOWNER) returned an owned WinForms form itself (measured),
+  // since it follows owners of WS_POPUP windows only
+  it('should name the window the active one belongs to, through the owner chain', () => {
+    expect(source).toMatch(/GetWindow\(owner, GW_OWNER\)/);
+    expect(source).toMatch(/Owners\(foreground\)/);
+    expect(source).toMatch(/\\"owner\\":/);
+    expect(source).not.toMatch(/extern IntPtr GetAncestor/);
+  });
+
+  // An MCP client's default environment has 12 variables on Windows; AutoCAD MEP started with it
+  // crashed its licensing agent (measured). Programs get the user's environment, not inherited
+  it('should build the environment of a Start menu launch, without inheriting its own', () => {
+    expect(source).toMatch(/case "environment":/);
+    expect(source).toMatch(/CreateEnvironmentBlock\(out block, token, false\)/);
+  });
+
   it('should press and release every typed character', () => {
     expect(source).toMatch(/UnicodeKey\([^)]*false\)/);
     expect(source).toMatch(/UnicodeKey\([^)]*true\)/);

@@ -1,7 +1,8 @@
 /**
  * AppLauncher Module
  * macOS: AppleScript/osascript
- * Windows: PowerShell (Start-Process, Stop-Process, Get-Process)
+ * Windows: PowerShell (Start-Process, Stop-Process, Get-Process), launching with the user's
+ *          environment from the C# helper (win-helper.ts)
  * Linux (X11): gtk-launch (desktop entries), pgrep (process lookup), wmctrl (closing windows)
  */
 
@@ -13,8 +14,41 @@ import { promisify } from 'node:util';
 import { PS_FLAGS, PS_UTF8_OUTPUT, escapePowerShell } from './powershell.js';
 import { assertX11, exitCode, listX11Windows, missingToolError, runTool, windowIdArg } from './linux.js';
 import type { X11Window } from './linux.js';
+import { winHelper } from './win-helper.js';
 
 const execFileAsync = promisify(execFile);
+
+/** Building the user's environment takes milliseconds in the Windows helper */
+const ENVIRONMENT_TIMEOUT_MS = 5_000;
+
+/** A PowerShell call of a Windows launch, including the Start menu search (0.7 s for 890 entries) */
+const LAUNCH_TIMEOUT_MS = 15_000;
+
+/** How many Start menu entries a refused name lists */
+const MAX_CANDIDATES = 10;
+
+/** A Windows Start menu shortcut: its name as the Start menu shows it, and its path */
+export interface Shortcut {
+  name: string;
+  path: string;
+}
+
+/**
+ * The Start menu entry a name starts, or the entries a refusal lists. Only an entry with exactly
+ * the name (ignoring case) is started: the first entry containing the name used to be taken, and
+ * "Einstellungen" (Windows Settings in German) would have run "AutoCAD-Einstellungen auf Vorgabe
+ * zurücksetzen". Entries for all users come first, so of two with the same name theirs wins.
+ */
+export function pickShortcut(appName: string, shortcuts: Shortcut[]): { path: string } | { candidates: string[] } {
+  const needle = appName.trim().toLowerCase();
+  const exact = shortcuts.find((s) => s.name.toLowerCase() === needle);
+  if (exact) return { path: exact.path };
+
+  const names = [...new Set(shortcuts.map((s) => s.name).filter((n) => n.toLowerCase().includes(needle)))];
+  const rank = (name: string): number => (name.toLowerCase().startsWith(needle) ? 0 : 1);
+  names.sort((a, b) => rank(a) - rank(b) || a.length - b.length || a.localeCompare(b));
+  return { candidates: names.slice(0, MAX_CANDIDATES) };
+}
 
 /** How long gtk-launch may take to hand over to the application */
 const LAUNCHER_TIMEOUT_MS = 15000;
@@ -213,29 +247,116 @@ export class AppLauncher {
 
   // --- Windows Implementation ---
 
+  /**
+   * Start-Process takes a program, a path, a document or a URL. Any other name goes to the Start
+   * menus, where only an entry of exactly that name is started (pickShortcut). Both run with the
+   * environment a Start menu launch gets, not with the server's own (userEnvironment).
+   */
   private async launchWindows(appName: string): Promise<string> {
-    const safe = escapePowerShell(appName);
-    // Try Start-Process first, then fallback to Start Menu shortcut search
+    // An empty name is contained in every Start menu entry
+    if (!appName.trim()) throw new Error(`Failed to launch "${appName}": no application name given.`);
+    // The Start menus by their known folders: $env:ProgramData may be missing from the
+    // environment an MCP client starts the server with, and so from this PowerShell's. Only the
+    // entries containing the name come back (IndexOf: -like would take [ ] * ? as wildcards)
     const script = `
 try {
-  Start-Process '${safe}'
+  Start-Process '${escapePowerShell(appName)}' -ErrorAction Stop
   Write-Output 'ok'
 } catch {
-  $shortcut = Get-ChildItem "$env:ProgramData\\Microsoft\\Windows\\Start Menu" -Recurse -Filter '*.lnk' | Where-Object { $_.BaseName -like '*${safe}*' } | Select-Object -First 1
-  if ($shortcut) {
-    Start-Process $shortcut.FullName
-    Write-Output 'ok'
-  } else {
-    throw "Application '${safe}' not found"
-  }
+  $reason = $_.Exception.Message
+  $needle = '${escapePowerShell(appName.trim())}'
+  $shortcuts = @(@([Environment]::GetFolderPath('CommonStartMenu'), [Environment]::GetFolderPath('StartMenu')) |
+    Where-Object { $_ -and (Test-Path -LiteralPath $_) } |
+    ForEach-Object { Get-ChildItem -LiteralPath $_ -Recurse -Filter '*.lnk' -ErrorAction SilentlyContinue } |
+    Where-Object { $_.BaseName.IndexOf($needle, [StringComparison]::OrdinalIgnoreCase) -ge 0 } |
+    ForEach-Object { @{ name = $_.BaseName; path = $_.FullName } })
+  Write-Output ('notfound ' + (ConvertTo-Json -Compress -Depth 4 -InputObject @{ reason = $reason; shortcuts = $shortcuts }))
 }`;
 
     try {
-      await execFileAsync('powershell', [...PS_FLAGS, PS_UTF8_OUTPUT + script], { windowsHide: true, timeout: 15000 });
-      return `Launched: ${appName}`;
+      const env = await this.userEnvironment();
+      const answer = await this.runPowerShell(script, env);
+      if (answer === 'ok') return `Launched: ${appName}`;
+      if (!answer.startsWith('notfound ')) throw new Error(`unexpected answer from PowerShell: ${answer.slice(0, 200)}`);
+
+      const { reason, shortcuts } = JSON.parse(answer.slice('notfound '.length)) as { reason: string; shortcuts: Shortcut[] };
+      const pick = pickShortcut(appName, shortcuts);
+      if ('path' in pick) {
+        // A shortcut whose program is gone: Start-Process returned with no error after 3.4 s for
+        // a gone local target and hung past the timeout for one on a network drive (measured).
+        // Shortcuts without a file target (shell items, some installers' entries) start unchecked
+        // TargetPath comes with variables expanded (%windir% of Character Map's, measured)
+        const shortcut = escapePowerShell(pick.path);
+        const started = await this.runPowerShell(
+          `$target = (New-Object -ComObject WScript.Shell).CreateShortcut('${shortcut}').TargetPath
+if ($target -and -not (Test-Path -LiteralPath $target)) {
+  Write-Output ('missing ' + $target)
+} else {
+  try {
+    Start-Process -FilePath '${shortcut}' -ErrorAction Stop
+    Write-Output 'ok'
+  } catch {
+    Write-Output ('failed ' + $_.Exception.Message)
+  }
+}`,
+          env,
+        );
+        if (started.startsWith('missing ')) {
+          throw new Error(
+            `the Start menu entry "${pick.path}" points to "${started.slice('missing '.length)}", which does not exist.`,
+          );
+        }
+        if (started.startsWith('failed ')) {
+          const reason = started.slice('failed '.length).trim().replace(/\.$/, '');
+          throw new Error(`Start-Process could not start "${pick.path}" (${reason}).`);
+        }
+        if (started !== 'ok') throw new Error(`unexpected answer from PowerShell: ${started.slice(0, 200)}`);
+        return `Launched: ${appName} (Start menu: ${pick.path})`;
+      }
+      throw new Error(
+        pick.candidates.length > 0
+          ? 'it is neither a program nor the name of a Start menu entry. Entries containing it: ' +
+              `${pick.candidates.map((name) => `"${name}"`).join(', ')}. ` +
+              'Pass one of these names exactly, or the full path of a program or shortcut.'
+          : `it is neither a program nor the name of a Start menu entry (Start-Process: ${reason.trim().replace(/\.$/, '')}).`,
+      );
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
       throw new Error(`Failed to launch "${appName}": ${msg}`);
+    }
+  }
+
+  /**
+   * The environment a program started from the Start menu gets, built by the C# helper. An MCP
+   * client starts the server with a few variables only (12 in the MCP SDK on Windows), and a
+   * program inherits them: AutoCAD MEP started so crashed its licensing agent (measured on
+   * Windows 11). Without the helper (Constrained Language Mode, for one) the server's own.
+   */
+  private async userEnvironment(): Promise<NodeJS.ProcessEnv> {
+    try {
+      return JSON.parse(await winHelper.request('environment', [], ENVIRONMENT_TIMEOUT_MS)) as NodeJS.ProcessEnv;
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      console.error(`${msg} Launching with CoDriver's own environment.`);
+      return process.env;
+    }
+  }
+
+  /** Run a PowerShell script hidden and return its output, trimmed */
+  private async runPowerShell(script: string, env: NodeJS.ProcessEnv): Promise<string> {
+    try {
+      const { stdout } = await execFileAsync('powershell', [...PS_FLAGS, PS_UTF8_OUTPUT + script], {
+        windowsHide: true,
+        timeout: LAUNCH_TIMEOUT_MS,
+        env,
+      });
+      return String(stdout).trim();
+    } catch (error) {
+      // Its own message would be "Command failed:" followed by the whole script
+      if ((error as { killed?: boolean }).killed) {
+        throw new Error(`PowerShell did not finish within ${LAUNCH_TIMEOUT_MS / 1000} s.`);
+      }
+      throw error;
     }
   }
 

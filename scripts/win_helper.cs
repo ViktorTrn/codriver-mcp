@@ -1,5 +1,5 @@
 // Windows: CoDriver's long-running helper for windows, monitors, screenshots, UI Automation, the
-// cursor and typed text.
+// cursor, typed text and the environment of launched programs.
 //
 // Started once per server by win-helper.ts in a hidden Windows PowerShell, which compiles this
 // file with Add-Type (C# 5, .NET Framework). Before it, every call started a new PowerShell and
@@ -50,7 +50,7 @@ public static class CoDriverWinHelper {
     [DllImport("user32.dll")]
     static extern bool IsIconic(IntPtr hWnd);
     [DllImport("user32.dll")]
-    static extern IntPtr GetAncestor(IntPtr hWnd, uint flags);
+    static extern IntPtr GetWindow(IntPtr hWnd, uint command);
     [DllImport("user32.dll")]
     static extern bool BringWindowToTop(IntPtr hWnd);
     [DllImport("user32.dll")]
@@ -67,6 +67,16 @@ public static class CoDriverWinHelper {
     static extern bool GetCursorPos(out POINT point);
     [DllImport("user32.dll", SetLastError = true)]
     static extern uint SendInput(uint count, INPUT[] inputs, int size);
+    [DllImport("kernel32.dll")]
+    static extern IntPtr GetCurrentProcess();
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool CloseHandle(IntPtr handle);
+    [DllImport("advapi32.dll", SetLastError = true)]
+    static extern bool OpenProcessToken(IntPtr process, uint access, out IntPtr token);
+    [DllImport("userenv.dll", SetLastError = true)]
+    static extern bool CreateEnvironmentBlock(out IntPtr environment, IntPtr token, bool inherit);
+    [DllImport("userenv.dll", SetLastError = true)]
+    static extern bool DestroyEnvironmentBlock(IntPtr environment);
 
     delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
     delegate bool MonitorEnumProc(IntPtr monitor, IntPtr hdc, ref RECT bounds, IntPtr data);
@@ -101,11 +111,13 @@ public static class CoDriverWinHelper {
     }
 
     const uint MONITORINFOF_PRIMARY = 1;
-    const uint GA_ROOTOWNER = 3;
+    const uint GW_OWNER = 4;
     const int SW_RESTORE = 9;
     const uint INPUT_KEYBOARD = 1;
     const uint KEYEVENTF_KEYUP = 2;
     const uint KEYEVENTF_UNICODE = 4;
+    const uint TOKEN_DUPLICATE = 0x0002;
+    const uint TOKEN_QUERY = 0x0008;
     static readonly IntPtr DPI_UNAWARE = new IntPtr(-1);
     static readonly IntPtr DPI_PER_MONITOR_AWARE = new IntPtr(-3);
     static readonly IntPtr DPI_PER_MONITOR_AWARE_V2 = new IntPtr(-4);
@@ -156,6 +168,8 @@ public static class CoDriverWinHelper {
                     int.Parse(Arg(parts, 2), CultureInfo.InvariantCulture));
             case "type":
                 return TypeText(Arg(parts, 1), int.Parse(Arg(parts, 2), CultureInfo.InvariantCulture));
+            case "environment":
+                return UserEnvironment();
             default:
                 throw new ProtocolException("unknown command " + parts[0]);
         }
@@ -253,6 +267,46 @@ public static class CoDriverWinHelper {
         return count;
     }
 
+    // --- Environment ---
+
+    /// The environment a program started from the Start menu gets, as a JSON object: the system's,
+    /// the user's and the session's variables, built fresh (CreateEnvironmentBlock, not inherited).
+    /// An MCP client starts the server with a few variables only, 12 in the MCP SDK on Windows, and
+    /// programs launched with them lack ProgramData, CommonProgramFiles and others: AutoCAD MEP
+    /// started so crashed its licensing agent (measured on Windows 11).
+    static string UserEnvironment() {
+        IntPtr token;
+        if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE, out token)) {
+            throw new InvalidOperationException("OpenProcessToken failed with Windows error " + Marshal.GetLastWin32Error());
+        }
+        IntPtr block;
+        try {
+            if (!CreateEnvironmentBlock(out block, token, false)) {
+                throw new InvalidOperationException("CreateEnvironmentBlock failed with Windows error " + Marshal.GetLastWin32Error());
+            }
+        } finally {
+            CloseHandle(token);
+        }
+        try {
+            // "NAME=value" strings, each ended by a null character, the block by an empty one
+            var entries = new List<string>();
+            IntPtr at = block;
+            while (true) {
+                string entry = Marshal.PtrToStringUni(at);
+                if (string.IsNullOrEmpty(entry)) break;
+                // Per-drive directories ("=C:=C:\") are no variables
+                int separator = entry.IndexOf('=', 1);
+                if (entry[0] != '=' && separator > 0) {
+                    entries.Add(Json(entry.Substring(0, separator)) + ":" + Json(entry.Substring(separator + 1)));
+                }
+                at = new IntPtr(at.ToInt64() + 2L * (entry.Length + 1));
+            }
+            return "{" + string.Join(",", entries) + "}";
+        } finally {
+            DestroyEnvironmentBlock(block);
+        }
+    }
+
     // --- Windows ---
 
     static string WindowTitle(IntPtr hWnd) {
@@ -299,7 +353,16 @@ public static class CoDriverWinHelper {
         if (foreground == IntPtr.Zero || !IsWindowVisible(foreground)) return "null";
         string title = WindowTitle(foreground);
         if (title.Length == 0) return "null";
-        return "{\"id\":" + ((int)foreground).ToString(CultureInfo.InvariantCulture) + ",\"title\":" + Json(title) + "}";
+        // A dialog belongs to the window it was opened for, which is the one expectWindow likely
+        // names: AutoCAD MEP's file dialog in front of the drawing. The farthest owner that is
+        // shown with a title: a Delphi main form's owner is its hidden application window
+        string owner = "";
+        foreach (IntPtr candidate in Owners(foreground)) {
+            if (!IsWindowVisible(candidate)) continue;
+            string ownerTitle = WindowTitle(candidate);
+            if (ownerTitle.Length > 0) owner = ",\"owner\":" + Json(ownerTitle);
+        }
+        return "{\"id\":" + ((int)foreground).ToString(CultureInfo.InvariantCulture) + ",\"title\":" + Json(title) + owner + "}";
     }
 
     /// The main window of the first process by name whose title contains the text, like the
@@ -365,7 +428,18 @@ public static class CoDriverWinHelper {
     /// dialog); desktop_type names the window it typed into.
     static bool InFront(IntPtr target) {
         IntPtr foreground = GetForegroundWindow();
-        return foreground == target || (foreground != IntPtr.Zero && GetAncestor(foreground, GA_ROOTOWNER) == target);
+        return foreground == target || (foreground != IntPtr.Zero && Owners(foreground).Contains(target));
+    }
+
+    /// The windows that own this one, nearest first. Not GetAncestor(GA_ROOTOWNER): it follows the
+    /// owners of WS_POPUP windows only and returned an owned WinForms form itself (measured).
+    static List<IntPtr> Owners(IntPtr window) {
+        var owners = new List<IntPtr>();
+        // Owner chains are short; the bound only guards against a cycle
+        for (IntPtr owner = GetWindow(window, GW_OWNER); owner != IntPtr.Zero && owners.Count < 32; owner = GetWindow(owner, GW_OWNER)) {
+            owners.Add(owner);
+        }
+        return owners;
     }
 
     // --- Monitors and capture ---

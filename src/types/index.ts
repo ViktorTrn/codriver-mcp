@@ -36,6 +36,8 @@ export interface ActiveWindow {
   title: string;
   /** macOS: the app the window belongs to */
   processName?: string;
+  /** Windows: title of the window this one belongs to (its root owner), a dialog's main window */
+  owner?: string;
 }
 
 /** Screenshot options */

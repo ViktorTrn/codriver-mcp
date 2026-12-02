@@ -17,9 +17,15 @@ vi.mock('node:fs/promises', async (importOriginal) => {
   return { ...actual, readFile: vi.fn(actual.readFile), readlink: vi.fn(actual.readlink) };
 });
 
+// Windows asks the C# helper for the user's environment; its own tests are in win-helper.test.ts
+vi.mock('../src/modules/win-helper.js', () => ({
+  winHelper: { request: vi.fn() },
+}));
+
 import { execFile, spawn } from 'node:child_process';
 import { readFile, readlink } from 'node:fs/promises';
-import { AppLauncher, parseDesktopEntry, scoreDesktopEntry } from '../src/modules/app-launcher.js';
+import { AppLauncher, parseDesktopEntry, pickShortcut, scoreDesktopEntry } from '../src/modules/app-launcher.js';
+import { winHelper } from '../src/modules/win-helper.js';
 import { callsOf, exitError, mockCommands, stubLinux } from './helpers/linux.js';
 import type { Responder } from './helpers/linux.js';
 
@@ -61,6 +67,24 @@ function mockExecSuccess(stdout = '') {
     if (cb) cb(null, { stdout, stderr: '' });
     return undefined as never;
   });
+}
+
+/** Answer the PowerShell calls in order with these outputs */
+function mockExecSequence(outputs: string[]) {
+  let call = 0;
+  mockExecFile.mockImplementation((...args: unknown[]) => {
+    const cb = args.find((a, i) => typeof a === 'function' && i >= 2) as
+      | ((err: Error | null, result: { stdout: string; stderr: string }) => void)
+      | undefined;
+    if (cb) cb(null, { stdout: outputs[call++] ?? '', stderr: '' });
+    return undefined as never;
+  });
+}
+
+/** The script of the n-th PowerShell call */
+function scriptOf(n: number): string {
+  const args = mockExecFile.mock.calls[n]![1] as string[];
+  return args[args.length - 1]!;
 }
 
 function mockExecError(message: string) {
@@ -176,12 +200,192 @@ describe('AppLauncher', () => {
   });
 
   describe('Windows', () => {
+    const USER_ENV = { SystemRoot: 'C:\\Windows', ProgramData: 'C:\\ProgramData', Path: 'C:\\Windows\\system32' };
+    const MEP = 'C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\AutoCAD MEP 2027 - Deutsch (German)';
+    // Start menu entries of AutoCAD 2027 and AutoCAD MEP 2027 on Win-Dev, abridged
+    const SHORTCUTS = [
+      { name: 'AutoCAD-Einstellungen auf Vorgabe zurücksetzen', path: 'C:\\SM\\AutoCAD 2027\\AutoCAD-Einstellungen auf Vorgabe zurücksetzen.lnk' },
+      { name: 'AutoCAD MEP 2027 - Deutsch (German) als AutoCAD', path: `${MEP}\\AutoCAD MEP 2027 - Deutsch (German) als AutoCAD.lnk` },
+      { name: 'AutoCAD MEP 2027 - Deutsch (German)', path: `${MEP}\\AutoCAD MEP 2027 - Deutsch (German).lnk` },
+      { name: 'Einstellungen von AutoCAD MEP 2027 - Deutsch (German) auf Vorgabe zurücksetzen', path: `${MEP}\\Einstellungen von AutoCAD MEP 2027.lnk` },
+    ];
+    const notFound = (shortcuts = SHORTCUTS) =>
+      `notfound ${JSON.stringify({ reason: 'Das System kann die angegebene Datei nicht finden', shortcuts })}`;
+
     beforeEach(() => {
       vi.stubGlobal('process', { ...process, platform: 'win32' });
+      vi.mocked(winHelper.request).mockResolvedValue(JSON.stringify(USER_ENV));
     });
 
     afterEach(() => {
       vi.unstubAllGlobals();
+    });
+
+    // An MCP client starts a server with a few variables only (12 in the MCP SDK on Windows), and
+    // a program inherits them from CoDriver: AutoCAD MEP started so crashed its licensing agent
+    // (measured), started with the user's environment it ran
+    describe('environment', () => {
+      it('should launch with the environment a Start menu launch gets, not the server\'s own', async () => {
+        mockExecSuccess('ok');
+
+        await launcher.launch('notepad');
+
+        expect(winHelper.request).toHaveBeenCalledWith('environment', [], expect.any(Number));
+        expect(mockExecFile.mock.calls[0]![2]).toEqual(expect.objectContaining({ env: USER_ENV, windowsHide: true }));
+      });
+
+      it('should launch with its own environment when the helper cannot build the user\'s', async () => {
+        mockExecSuccess('ok');
+        vi.mocked(winHelper.request).mockRejectedValue(new Error('CoDriver could not start its Windows helper'));
+        const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+        await launcher.launch('notepad');
+
+        expect((mockExecFile.mock.calls[0]![2] as { env?: unknown }).env).toBe(process.env);
+        expect(log).toHaveBeenCalledWith(expect.stringContaining('could not start its Windows helper'));
+        log.mockRestore();
+      });
+    });
+
+    // A name that is no program goes to the Start menu, where only an entry of exactly that name
+    // is started: the first one containing it was taken before, and "Einstellungen" (Settings)
+    // would have reset AutoCAD's settings
+    describe('Start menu', () => {
+      it('should start the entry named exactly so, ignoring case', async () => {
+        mockExecSequence([notFound(), 'ok']);
+
+        const result = await launcher.launch('autocad mep 2027 - deutsch (german)');
+
+        expect(result).toBe(`Launched: autocad mep 2027 - deutsch (german) (Start menu: ${MEP}\\AutoCAD MEP 2027 - Deutsch (German).lnk)`);
+        expect(scriptOf(1)).toContain(`Start-Process -FilePath '${MEP}\\AutoCAD MEP 2027 - Deutsch (German).lnk'`);
+        expect(mockExecFile.mock.calls[1]![2]).toEqual(expect.objectContaining({ env: USER_ENV }));
+      });
+
+      it('should start nothing for a part of a name, and name the entries containing it', async () => {
+        mockExecSequence([notFound()]);
+
+        await expect(launcher.launch('Einstellungen')).rejects.toThrow(
+          'Failed to launch "Einstellungen": it is neither a program nor the name of a Start menu entry. ' +
+            'Entries containing it: "Einstellungen von AutoCAD MEP 2027 - Deutsch (German) auf Vorgabe zurücksetzen", ' +
+            '"AutoCAD-Einstellungen auf Vorgabe zurücksetzen". Pass one of these names exactly, or the full path of a program or shortcut.',
+        );
+        expect(mockExecFile).toHaveBeenCalledTimes(1);
+      });
+
+      it('should report why Start-Process failed when no entry contains the name', async () => {
+        mockExecSequence([notFound([])]);
+
+        await expect(launcher.launch('Nonexistent')).rejects.toThrow(
+          'Failed to launch "Nonexistent": it is neither a program nor the name of a Start menu entry ' +
+            '(Start-Process: Das System kann die angegebene Datei nicht finden).',
+        );
+      });
+
+      // Win-Dev's Start menu has "Einstellungen" of a label program whose target on a network
+      // drive is gone: Start-Process hung past the timeout there, and returned with no error after
+      // 3.4 s for a gone local target (measured), so the launch would have been reported as done
+      it('should refuse an entry whose program is gone', async () => {
+        const label = { name: 'Einstellungen', path: 'C:\\SM\\Label für Windows\\Einstellungen.LNK' };
+        mockExecSequence([notFound([label]), 'missing L:\\labelwin\\einstell.exe']);
+
+        await expect(launcher.launch('Einstellungen')).rejects.toThrow(
+          'Failed to launch "Einstellungen": the Start menu entry "C:\\SM\\Label für Windows\\Einstellungen.LNK" ' +
+            'points to "L:\\labelwin\\einstell.exe", which does not exist.',
+        );
+        expect(scriptOf(1)).toContain('Test-Path -LiteralPath $target');
+      });
+
+      // Start-Process fails on a shortcut whose program asks for elevation and the user says no
+      it('should report why Start-Process failed on the entry, without the script', async () => {
+        const label = { name: 'Startcenter', path: 'C:\\SM\\Startcenter.lnk' };
+        mockExecSequence([notFound([label]), 'failed Der Vorgang wurde durch den Benutzer abgebrochen.']);
+
+        await expect(launcher.launch('Startcenter')).rejects.toThrow(
+          'Failed to launch "Startcenter": Start-Process could not start "C:\\SM\\Startcenter.lnk" (Der Vorgang wurde durch den Benutzer abgebrochen).',
+        );
+      });
+
+      it('should not report a launch on an unexpected answer', async () => {
+        mockExecSequence([notFound([{ name: 'Startcenter', path: 'C:\\SM\\Startcenter.lnk' }]), 'WARNUNG: irgendwas']);
+
+        await expect(launcher.launch('Startcenter')).rejects.toThrow('unexpected answer from PowerShell: WARNUNG: irgendwas');
+      });
+
+      // An empty name is contained in every entry: all of them would come back
+      it('should refuse an empty name without running anything', async () => {
+        await expect(launcher.launch('  ')).rejects.toThrow('Failed to launch "  ": no application name given.');
+        expect(mockExecFile).not.toHaveBeenCalled();
+      });
+
+      it('should say so when PowerShell does not finish in time', async () => {
+        mockExecFile.mockImplementation((...args: unknown[]) => {
+          const cb = args.find((a, i) => typeof a === 'function' && i >= 2) as (err: Error | null) => void;
+          cb(Object.assign(new Error('Command failed: powershell -NoProfile ... (the whole script)'), { killed: true }));
+          return undefined as never;
+        });
+
+        await expect(launcher.launch('notepad')).rejects.toThrow(
+          'Failed to launch "notepad": PowerShell did not finish within 15 s.',
+        );
+      });
+
+      it('should escape single quotes in the shortcut path', async () => {
+        mockExecSequence([notFound([{ name: "Bob's Tool", path: "C:\\SM\\Bob's Tool.lnk" }]), 'ok']);
+
+        await launcher.launch("Bob's Tool");
+
+        expect(scriptOf(1)).toContain("Start-Process -FilePath 'C:\\SM\\Bob''s Tool.lnk'");
+      });
+
+      it('should search the Start menus of all users and of the user by their known folders', async () => {
+        mockExecSuccess('ok');
+
+        await launcher.launch('notepad');
+
+        // Not $env:ProgramData: an MCP client's environment may not have it
+        expect(scriptOf(0)).toContain("GetFolderPath('CommonStartMenu')");
+        expect(scriptOf(0)).toContain("GetFolderPath('StartMenu')");
+      });
+
+      // All 890 entries of Win-Dev would come back otherwise, and execFile buffers 1 MB of output
+      it('should send back only the entries containing the name, ignoring case', async () => {
+        mockExecSuccess('ok');
+
+        await launcher.launch("  Bob's Tool ");
+
+        expect(scriptOf(0)).toContain("$needle = 'Bob''s Tool'");
+        expect(scriptOf(0)).toContain('$_.BaseName.IndexOf($needle, [StringComparison]::OrdinalIgnoreCase) -ge 0');
+      });
+    });
+
+    describe('pickShortcut', () => {
+      it('should pick the entry with exactly the name', () => {
+        expect(pickShortcut('AutoCAD MEP 2027 - Deutsch (German)', SHORTCUTS)).toEqual({ path: SHORTCUTS[2]!.path });
+      });
+
+      it('should list entries starting with the name first, shorter ones before longer ones', () => {
+        expect(pickShortcut('AutoCAD MEP', SHORTCUTS)).toEqual({
+          candidates: [
+            'AutoCAD MEP 2027 - Deutsch (German)',
+            'AutoCAD MEP 2027 - Deutsch (German) als AutoCAD',
+            'Einstellungen von AutoCAD MEP 2027 - Deutsch (German) auf Vorgabe zurücksetzen',
+          ],
+        });
+      });
+
+      it('should list each name once and at most ten', () => {
+        const many = Array.from({ length: 14 }, (_, i) => ({ name: `Tool ${i}`, path: `C:\\SM\\Tool ${i}.lnk` }));
+        const twice = [...many, { name: 'Tool 0', path: 'C:\\User\\Tool 0.lnk' }];
+
+        expect((pickShortcut('Tool', twice) as { candidates: string[] }).candidates).toHaveLength(10);
+        expect(new Set((pickShortcut('Tool', twice) as { candidates: string[] }).candidates).size).toBe(10);
+      });
+
+      it('should take the first of several entries with exactly the name, the one for all users', () => {
+        const both = [{ name: 'Editor', path: 'C:\\All\\Editor.lnk' }, { name: 'Editor', path: 'C:\\User\\Editor.lnk' }];
+
+        expect(pickShortcut('Editor', both)).toEqual({ path: 'C:\\All\\Editor.lnk' });
+      });
     });
 
     describe('launch', () => {

@@ -61,6 +61,12 @@ CoDriver requires two system permissions. Grant them in **System Settings > Priv
 
 > **Note:** robotjs requires **Visual Studio Build Tools** to compile native modules on Windows. Install via `npm install --global windows-build-tools` or download from [Visual Studio](https://visualstudio.microsoft.com/downloads/).
 
+**`desktop_launch`** takes a program (`notepad`), the full path of a program or shortcut, or the
+exact name of a Start menu entry (`AutoCAD MEP 2027 - Deutsch (German)`). A part of a name starts
+nothing and lists the entries containing it, and an entry whose program is gone is reported as
+such. Programs start with the environment the Start menu would give them, not with the few
+variables an MCP client passes to the server: AutoCAD MEP's licensing agent crashed with those.
+
 ### Linux Setup (X11)
 
 CoDriver drives the desktop through standard X11 tools. Install them once:

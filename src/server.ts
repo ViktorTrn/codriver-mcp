@@ -362,12 +362,21 @@ export function createServer({ indicator }: ServerOptions = {}): McpServer {
       if (expectWindow !== undefined) {
         const title = before?.title;
         if (title === undefined || !title.toLowerCase().includes(expectWindow.toLowerCase())) {
-          const actual =
+          let actual =
             before === undefined ? `the active window could not be determined (${why})`
             : before === null ? 'no window is active'
             : `the active window is ${describeWindow(before)}`;
+          // A dialog of the expected window stays refused: a "Save changes?" that came up unasked
+          // would take typed letters as its shortcuts. Saying whose it is lets a model go on
+          let hint = '';
+          if (before?.owner) {
+            actual += `, which belongs to "${before.owner}"`;
+            if (before.owner.toLowerCase().includes(expectWindow.toLowerCase())) {
+              hint = ' To type into it, pass part of its own title as expectWindow.';
+            }
+          }
           return {
-            content: [{ type: 'text' as const, text: `Error: Nothing typed. Expected "${expectWindow}", but ${actual}.` }],
+            content: [{ type: 'text' as const, text: `Error: Nothing typed. Expected "${expectWindow}", but ${actual}.${hint}` }],
             isError: true,
           };
         }
@@ -760,7 +769,9 @@ export function createServer({ indicator }: ServerOptions = {}): McpServer {
           .string()
           .describe(
             'Application name (e.g. "Safari", "Finder", "Visual Studio Code"). ' +
-            'On Linux: name from the application menu, desktop file ID or executable (e.g. "Firefox", "xed").'
+            'On Linux: name from the application menu, desktop file ID or executable (e.g. "Firefox", "xed"). ' +
+            'On Windows: a program, the full path of a program or shortcut, or the exact name of a Start menu entry; ' +
+            'a part of a name starts nothing and lists the entries containing it.'
           ),
       },
       annotations: {

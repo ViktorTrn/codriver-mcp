@@ -182,6 +182,34 @@ describe('desktop_type active window check', () => {
       expect(inputController.type).not.toHaveBeenCalled();
     });
 
+    // AutoCAD MEP's file dialog in front of the drawing that expectWindow names. Typing stays
+    // refused, since an unexpected "Save changes?" would take typed letters as its shortcuts,
+    // but the refusal says whose window it is and how to type into it
+    it('should name the window a refused one belongs to, and how to type into it', async () => {
+      const call = await connect();
+      mockActive.mockResolvedValue({ id: 7, title: 'Datei auswählen', owner: 'AutoCAD MEP 2027 - [Zeichnung1.dwg]' });
+
+      const { text, isError } = await call('desktop_type', { text: 'C:\\Plan.dwg', expectWindow: 'autocad mep' });
+
+      expect(isError).toBe(true);
+      expect(text).toBe(
+        'Error: Nothing typed. Expected "autocad mep", but the active window is "Datei auswählen", which belongs to ' +
+          '"AutoCAD MEP 2027 - [Zeichnung1.dwg]". To type into it, pass part of its own title as expectWindow.',
+      );
+      expect(inputController.type).not.toHaveBeenCalled();
+    });
+
+    it('should name the owner without the hint when it is not the expected window either', async () => {
+      const call = await connect();
+      mockActive.mockResolvedValue({ id: 7, title: 'Speichern unter', owner: 'Editor' });
+
+      const { text } = await call('desktop_type', { text: 'hello', expectWindow: 'Tastenkürzel' });
+
+      expect(text).toBe(
+        'Error: Nothing typed. Expected "Tastenkürzel", but the active window is "Speichern unter", which belongs to "Editor".',
+      );
+    });
+
     it('should refuse expectWindow when the active window cannot be determined', async () => {
       const call = await connect();
       mockActive.mockRejectedValue(new Error('xdotool is not installed'));
