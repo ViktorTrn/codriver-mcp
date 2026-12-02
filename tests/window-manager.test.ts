@@ -216,6 +216,15 @@ describe('WindowManager', () => {
 
         await expect(wm.focusWindow('Nowhere')).rejects.toThrow('No app matching "Nowhere" found');
       });
+
+      // The helper picks the app as desktop_read_ui does (matchApp): an exact name first, and a part
+      // of several apps' names brings none of them to the front
+      it('should name the apps when several match in that case', async () => {
+        mockExecError('osascript: execution error: not allowed assistive access (-25211)');
+        mockQuery.mockResolvedValue('several Code, Code - Insiders\n');
+
+        await expect(wm.focusWindow('Cod')).rejects.toThrow('Several apps match "Cod": Code, Code - Insiders');
+      });
     });
   });
 

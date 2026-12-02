@@ -4,9 +4,11 @@
  *        broken on Sequoia), robotjs on Windows and Linux (X11, via the XTest extension); on
  *        Windows the C# helper puts the cursor (win-helper.ts), because robotjs lands one pixel short
  * Keyboard: robotjs (cross-platform); text on Linux is typed with xdotool, because robotjs
- *        assumes a US keyboard layout there, and on Windows by the C# helper, because robotjs
- *        never releases the characters it types there; arrow keys on macOS go through the
- *        Swift helper, because robotjs leaves out the device flags that system shortcuts check
+ *        assumes a US keyboard layout there, on Windows by the C# helper, because robotjs
+ *        never releases the characters it types there, and on macOS by the Swift helper, because
+ *        robotjs's characters took the modifiers a combination left in the session; arrow keys
+ *        on macOS go through the Swift helper, because robotjs leaves out the device flags that
+ *        system shortcuts check, and the helper releases the modifiers of robotjs's combinations
  */
 
 import robot from '@jitsi/robotjs';
@@ -167,13 +169,8 @@ export class InputController {
       await this.typeLinux(text, slowly);
     } else if (process.platform === 'win32') {
       await this.typeWindows(text, slowly);
-    } else if (slowly) {
-      for (const char of text) {
-        robot.typeString(char);
-        await sleep(SLOW_TYPING_DELAY_MS);
-      }
     } else {
-      robot.typeString(text);
+      await this.typeMacOS(text, slowly);
     }
   }
 
@@ -232,6 +229,10 @@ export class InputController {
       if (repeat > 1 && i < repeat - 1) {
         await sleep(50);
       }
+    }
+
+    if (process.platform === 'darwin' && modifiers.length > 0) {
+      await this.releaseMacOS(modifiers);
     }
   }
 
@@ -362,11 +363,49 @@ export class InputController {
   // --- macOS: commands for the long-running Swift helper (scripts/mac_helper.swift) ---
   // The second argument of send() is how long the helper pauses between the events.
 
-  /** Press a key with explicit device flags, like a physical key; all repeats in one command */
+  /**
+   * Press a key with explicit device flags, like a physical key; all repeats in one command. The
+   * helper releases the modifiers afterwards, or the flags would stay in the session's state.
+   */
   private async keyMacOS(keyCode: number, keyFlags: number, modifiers: string[], repeat: number): Promise<void> {
     const flags = modifiers.reduce((all, modifier) => all | (MAC_MODIFIER_FLAGS[modifier] ?? 0), keyFlags);
-    // Per press: 10 ms after key down and after key up, 50 ms before the next press (as robotjs)
-    await macHelper.send(`key ${keyCode} ${flags} ${repeat}`, repeat * 70);
+    // Per press: 10 ms after key down and after key up, 50 ms before the next press (as robotjs),
+    // and up to four modifier releases of 10 ms
+    await macHelper.send(`key ${keyCode} ${flags} ${repeat}`, repeat * 70 + 40);
+  }
+
+  /**
+   * Release the modifiers of a combination robotjs pressed. robotjs sets them on the key's own
+   * events and never releases them, so the session's state kept them (Command after cmd+n), and
+   * every event made later without a source took them: typed characters arrived as Command
+   * shortcuts and clicks as Command clicks (measured on macOS 27.2). The key went out already,
+   * so a failure is logged, not thrown: a model would press it again.
+   */
+  private async releaseMacOS(modifiers: string[]): Promise<void> {
+    const flags = modifiers.reduce((all, modifier) => all | (MAC_MODIFIER_FLAGS[modifier] ?? 0), 0);
+    try {
+      await macHelper.send(`release ${flags}`, 40);
+    } catch (error) {
+      console.error(`CoDriver: the modifiers of the key combination may still count as held: ${(error as Error).message}`);
+    }
+  }
+
+  /**
+   * Type through the helper: each character pressed and released with no modifier flags, also
+   * characters beyond U+FFFF (robotjs cut them to 16 bits), the text base64 encoded because the
+   * helper reads a line of words. It never falls back to robotjs, which typed nothing after a
+   * combination (see releaseMacOS) and would type a partly typed text twice.
+   */
+  private async typeMacOS(text: string, slowly: boolean): Promise<void> {
+    if (text === '') return;
+    const delayMs = slowly ? SLOW_TYPING_DELAY_MS : 0;
+    // A character takes well under a millisecond in the helper, plus its pause; twice that and
+    // 5 s on top of send's own 5 s, as on Windows, so a late timer does not end the helper midway
+    const characters = [...text].length;
+    await macHelper.send(
+      `type ${Buffer.from(text, 'utf8').toString('base64')} ${delayMs}`,
+      5_000 + characters * (delayMs + 1) * 2,
+    );
   }
 
   private async clickMacOS(x: number, y: number, button: string, doubleClick: boolean): Promise<void> {

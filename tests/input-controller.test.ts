@@ -115,8 +115,13 @@ describe('InputController', () => {
     });
   });
 
-  // On macOS robotjs posts a key-down and a key-up per character
-  describe('type (macOS - robotjs)', () => {
+  // robotjs's typed characters take the session's modifier state, which a combination such as
+  // cmd+n leaves at Command, so they arrived as Command shortcuts and nothing was typed; it also
+  // cut characters beyond U+FFFF to 16 bits (measured on macOS 27.2). The helper types with
+  // explicit flags and whole characters. The text goes base64 encoded, the helper reads words.
+  describe('type (macOS - helper)', () => {
+    const base64 = (text: string) => Buffer.from(text, 'utf8').toString('base64');
+
     beforeEach(() => {
       vi.stubGlobal('process', { ...process, platform: 'darwin' });
     });
@@ -125,18 +130,40 @@ describe('InputController', () => {
       vi.unstubAllGlobals();
     });
 
-    it('should type text at once', async () => {
-      await controller.type({ text: 'Hello World' });
+    it('should type text with the helper, not with robotjs', async () => {
+      await controller.type({ text: 'Grüße 🎉 AppData' });
 
-      expect(robot.typeString).toHaveBeenCalledWith('Hello World');
+      expect(mockSend).toHaveBeenCalledWith(`type ${base64('Grüße 🎉 AppData')} 0`, expect.any(Number));
+      expect(robot.typeString).not.toHaveBeenCalled();
     });
 
-    it('should type text slowly (char by char)', async () => {
+    it('should have the helper pause between characters when typing slowly', async () => {
       await controller.type({ text: 'Hi', slowly: true });
 
-      expect(robot.typeString).toHaveBeenCalledTimes(2);
-      expect(robot.typeString).toHaveBeenCalledWith('H');
-      expect(robot.typeString).toHaveBeenCalledWith('i');
+      expect(mockSend).toHaveBeenCalledWith(`type ${base64('Hi')} 50`, expect.any(Number));
+      expect(robot.typeString).not.toHaveBeenCalled();
+    });
+
+    it('should give the helper time for every character', async () => {
+      await controller.type({ text: 'x'.repeat(1000), slowly: true });
+
+      // Twice the pauses, as on Windows: a late timer must not end the helper midway
+      expect(mockSend.mock.calls[0]![1]).toBeGreaterThanOrEqual(2 * 1000 * 50);
+    });
+
+    it('should send nothing for an empty text', async () => {
+      await controller.type({ text: '' });
+
+      expect(mockSend).not.toHaveBeenCalled();
+      expect(robot.typeString).not.toHaveBeenCalled();
+    });
+
+    // The helper may have typed part of the text: robotjs would type all of it again
+    it('should report a failure of the helper without typing again with robotjs', async () => {
+      mockSend.mockRejectedValueOnce(new Error('CoDriver: typed 3 of 7 characters'));
+
+      await expect(controller.type({ text: 'AppData' })).rejects.toThrow('typed 3 of 7 characters');
+      expect(robot.typeString).not.toHaveBeenCalled();
     });
   });
 
@@ -295,6 +322,8 @@ describe('InputController', () => {
       await controller.key({ key: 'ctrl+left' });
 
       expect(robot.keyTap).not.toHaveBeenCalled();
+      // The helper releases the modifiers itself: no release command after it
+      expect(mockSend).toHaveBeenCalledTimes(1);
       expect(mockSend).toHaveBeenCalledWith(`key 123 ${0x40000 | 0x200000 | 0x800000} 1`, expect.any(Number));
     });
 
@@ -317,11 +346,50 @@ describe('InputController', () => {
       expect(mockSend.mock.calls[0]![1]).toBeGreaterThanOrEqual(100 * 70);
     });
 
-    it('should press other keys via robotjs as before', async () => {
+    it('should press a key without modifiers via robotjs and release nothing', async () => {
+      await controller.key({ key: 'enter' });
+
+      expect(robot.keyTap).toHaveBeenCalledWith('enter');
+      expect(mockSend).not.toHaveBeenCalled();
+    });
+
+    // robotjs sets the modifiers on the key's events only and never releases them, so the session
+    // kept Command after cmd+n, and every event made later without a source took it: typed
+    // characters became shortcuts, clicks Command clicks (measured on macOS 27.2)
+    it('should release the modifiers of a combination robotjs pressed', async () => {
       await controller.key({ key: 'ctrl+c' });
 
       expect(robot.keyTap).toHaveBeenCalledWith('c', ['control']);
-      expect(mockSend).not.toHaveBeenCalled();
+      expect(mockSend).toHaveBeenCalledWith(`release ${0x40000}`, expect.any(Number));
+      expect(vi.mocked(robot.keyTap).mock.invocationCallOrder[0]!).toBeLessThan(mockSend.mock.invocationCallOrder[0]!);
+    });
+
+    // The last modifier is pressed as the key; its own events carry the others' flags only
+    it('should release the other modifiers of a combination of modifiers only', async () => {
+      await controller.key({ key: 'cmd+shift' });
+
+      expect(robot.keyTap).toHaveBeenCalledWith('shift', ['command']);
+      expect(mockSend).toHaveBeenCalledWith(`release ${0x100000}`, expect.any(Number));
+    });
+
+    it('should release the modifiers once, after the last repeat', async () => {
+      await controller.key({ key: 'cmd+shift+z', repeat: 3 });
+
+      expect(robot.keyTap).toHaveBeenCalledTimes(3);
+      expect(mockSend).toHaveBeenCalledTimes(1);
+      expect(mockSend).toHaveBeenCalledWith(`release ${0x100000 | 0x20000}`, expect.any(Number));
+    });
+
+    // The key went out already: an error would have a model press it again
+    it('should not fail a pressed combination when the release fails', async () => {
+      mockSend.mockRejectedValueOnce(new Error('CoDriver: the macOS helper did not answer'));
+      const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+      await expect(controller.key({ key: 'cmd+n' })).resolves.toBeUndefined();
+
+      expect(robot.keyTap).toHaveBeenCalledTimes(1);
+      expect(log).toHaveBeenCalledWith(expect.stringContaining('did not answer'));
+      log.mockRestore();
     });
   });
 

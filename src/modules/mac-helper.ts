@@ -4,10 +4,11 @@
  * the user's cache and reused, keyed by a hash of the script.
  *
  * Two ways to use it:
- * - send(): mouse and arrow-key events go to one long-running instance, one command per line
- *   over stdin and one answer per line back. Well under a millisecond per command, where a
- *   swift -e snippet cost about 0.2 s (measured on macOS 27.2). request() asks the same instance
- *   for an answer: the active window, through the Accessibility API, which stays fresh there.
+ * - send(): mouse events, arrow keys, modifier releases and typed text go to one long-running
+ *   instance, one command per line over stdin and one answer per line back. Well under a
+ *   millisecond per command, where a swift -e snippet cost about 0.2 s (measured on macOS 27.2).
+ *   request() asks the same instance for an answer: the active window, through the
+ *   Accessibility API, which stays fresh there.
  * - query(): window list, app activation and the accessibility tree run a fresh instance per call
  *   (about 40 ms to start). A long-running process would see a stale frontmost app: AppKit
  *   refreshes it only on turns of the main run loop, which a helper waiting on stdin never makes
@@ -156,8 +157,9 @@ export class MacHelper {
     const child = await this.helper();
     return new Promise<string>((resolve, reject) => {
       const timer = setTimeout(() => {
-        // A helper that does not answer is stuck: end it, the next command starts a fresh one
-        this.stop(child, new Error(`CoDriver: the macOS helper did not answer "${command}".`));
+        // A helper that does not answer is stuck: end it, the next command starts a fresh one. Only
+        // the command's name: the arguments of type are the text, a password perhaps
+        this.stop(child, new Error(`CoDriver: the macOS helper did not answer "${command.split(' ')[0]}".`));
       }, timeoutMs);
       this.pending = { resolve, reject, timer };
       child.stdin.write(`${command}\n`);
@@ -187,7 +189,7 @@ export class MacHelper {
     // Without the Command Line Tools, swiftc would open an install dialog that takes the focus
     if (!hasSwiftToolchain()) {
       throw new Error(
-        'CoDriver needs the Swift toolchain for mouse input, arrow keys and window listing on macOS. ' +
+        'CoDriver needs the Swift toolchain for mouse input, typing, arrow keys and window listing on macOS. ' +
         'Install the Command Line Tools with: xcode-select --install'
       );
     }

@@ -9,8 +9,10 @@
 //   click <x> <y> <left|right|middle> <clicks>    clicks: 1 or 2
 //   drag <fromX> <fromY> <toX> <toY>
 //   scroll <x> <y> <vertical> <horizontal>        in lines; up and right are positive
-//   key <keyCode> <flags> <repeat>                 CGEventFlags as a number
-//   active                                         "ok" and the active window as the query below
+//   key <keyCode> <flags> <repeat>                 CGEventFlags as a number; releases its modifiers
+//   release <flags>                                releases the modifiers robotjs pressed (session tap)
+//   type <base64 text> <delayMs>                   UTF-8 text; delayMs pauses between characters
+//   active                                        "ok" and the active window as the query below
 //                                                  prints it: the Accessibility API stays fresh in
 //                                                  this process, unlike AppKit (measured)
 //
@@ -21,7 +23,8 @@
 //                      null where the app with the focus has no focused window; exit code 3
 //                      without the Accessibility permission
 //   displays           the active displays as JSON, main first, bounds in points
-//   activate <name>    activates the first regular app whose name contains <name>: "focused" or "not found"
+//   activate <name>    activates the regular app that <name> means (matchApp): "focused", "not found"
+//                      or "several <names>"
 //   ui <depth> [<id> | app <name>]
 //                      the accessibility tree of the focused window, of the window with that
 //                      CGWindowID, or of an app's window, as JSON; exit code 3 without the
@@ -94,10 +97,8 @@ func click(at point: CGPoint, button: Substring, clicks: Int) throws {
 
     CGWarpMouseCursorPosition(point)
     usleep(10000) // let the cursor settle
-    CGEvent(mouseEventSource: nil, mouseType: downType, mouseCursorPosition: point, mouseButton: mouseButton)?
-        .post(tap: .cghidEventTap)
-    CGEvent(mouseEventSource: nil, mouseType: upType, mouseCursorPosition: point, mouseButton: mouseButton)?
-        .post(tap: .cghidEventTap)
+    postPlain(CGEvent(mouseEventSource: nil, mouseType: downType, mouseCursorPosition: point, mouseButton: mouseButton))
+    postPlain(CGEvent(mouseEventSource: nil, mouseType: upType, mouseCursorPosition: point, mouseButton: mouseButton))
 
     if clicks == 2 {
         usleep(50000)
@@ -105,16 +106,15 @@ func click(at point: CGPoint, button: Substring, clicks: Int) throws {
         let up = CGEvent(mouseEventSource: nil, mouseType: upType, mouseCursorPosition: point, mouseButton: mouseButton)
         down?.setIntegerValueField(.mouseEventClickState, value: 2)
         up?.setIntegerValueField(.mouseEventClickState, value: 2)
-        down?.post(tap: .cghidEventTap)
-        up?.post(tap: .cghidEventTap)
+        postPlain(down)
+        postPlain(up)
     }
 }
 
 func drag(from start: CGPoint, to end: CGPoint) {
     CGWarpMouseCursorPosition(start)
     usleep(50000)
-    CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: start, mouseButton: .left)?
-        .post(tap: .cghidEventTap)
+    postPlain(CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: start, mouseButton: .left))
     usleep(50000)
 
     // Smooth drag in steps
@@ -122,23 +122,29 @@ func drag(from start: CGPoint, to end: CGPoint) {
     for step in 1...steps {
         let progress = CGFloat(step) / CGFloat(steps)
         let current = CGPoint(x: start.x + (end.x - start.x) * progress, y: start.y + (end.y - start.y) * progress)
-        CGEvent(mouseEventSource: nil, mouseType: .leftMouseDragged, mouseCursorPosition: current, mouseButton: .left)?
-            .post(tap: .cghidEventTap)
+        postPlain(CGEvent(mouseEventSource: nil, mouseType: .leftMouseDragged, mouseCursorPosition: current, mouseButton: .left))
         usleep(10000)
     }
 
-    CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: end, mouseButton: .left)?
-        .post(tap: .cghidEventTap)
+    postPlain(CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: end, mouseButton: .left))
 }
 
 func scroll(at point: CGPoint, vertical: Int32, horizontal: Int32) {
     CGWarpMouseCursorPosition(point)
     usleep(10000)
-    CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 2, wheel1: vertical, wheel2: horizontal, wheel3: 0)?
-        .post(tap: .cghidEventTap)
+    postPlain(CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 2, wheel1: vertical, wheel2: horizontal, wheel3: 0))
 }
 
-/// A key with explicit device flags, like a physical key (arrow keys need NumericPad and SecondaryFn)
+/// Posts a mouse or scroll event without modifier flags. Made without a source, an event takes
+/// the modifier flags of the session's state, which a key combination can leave set: a click
+/// after cmd+a arrived as a Command click (measured on 27.2 with a listen-only event tap)
+func postPlain(_ event: CGEvent?) {
+    event?.flags = []
+    event?.post(tap: .cghidEventTap)
+}
+
+/// A key with explicit device flags, like a physical key (arrow keys need NumericPad and SecondaryFn),
+/// its modifiers released afterwards at the same tap
 func key(_ keyCode: CGKeyCode, flags: CGEventFlags, repeat count: Int) throws {
     guard count >= 1 else {
         throw CommandError(reason: "repeat must be at least 1")
@@ -150,6 +156,67 @@ func key(_ keyCode: CGKeyCode, flags: CGEventFlags, repeat count: Int) throws {
             event?.flags = flags
             event?.post(tap: .cghidEventTap)
             usleep(10000)
+        }
+    }
+    release(flags, at: .cghidEventTap)
+}
+
+/// The modifier keys and their key codes, in the order a combination releases them
+let modifierKeys: [(flag: CGEventFlags, keyCode: CGKeyCode)] = [
+    (.maskCommand, 55), (.maskShift, 56), (.maskAlternate, 58), (.maskControl, 59),
+]
+
+/// The flagsChanged events that release the modifiers of these flags, one per modifier, each with
+/// the flags still held, the last with none. Flags without a modifier (an arrow key's numeric pad
+/// and fn) get a Shift release that clears them: a lone fn release could set off the globe key.
+func releaseSteps(_ flags: CGEventFlags) -> [(keyCode: CGKeyCode, flags: CGEventFlags)] {
+    var held = flags.intersection(CGEventFlags(modifierKeys.map(\.flag)))
+    var steps: [(keyCode: CGKeyCode, flags: CGEventFlags)] = []
+    for modifier in modifierKeys where held.contains(modifier.flag) {
+        held.remove(modifier.flag)
+        steps.append((modifier.keyCode, held))
+    }
+    if steps.isEmpty && !flags.intersection([.maskNumericPad, .maskSecondaryFn]).isEmpty {
+        steps.append((56, []))
+    }
+    return steps
+}
+
+/// Releases the modifiers of a key press, as a physical keyboard does. Without it the flags of the
+/// last key event stay in the state of the tap the press went to (robotjs's cmd+a left Command in
+/// the session's state, the helper's shift+left Shift, numeric pad and fn in the HID system's as
+/// well), and events made without a source take them. A release at the same tap clears them
+/// (measured on 27.2 for both taps).
+func release(_ flags: CGEventFlags, at tap: CGEventTapLocation) {
+    for step in releaseSteps(flags) {
+        guard let event = CGEvent(keyboardEventSource: keySource, virtualKey: step.keyCode, keyDown: false) else { continue }
+        event.type = .flagsChanged
+        event.flags = step.flags
+        event.post(tap: tap)
+        usleep(10000)
+    }
+}
+
+/// The key events that type a text: one Unicode scalar each, in UTF-16, so a character beyond
+/// U+FFFF goes as its surrogate pair in one event (robotjs cut it to 16 bits: 🎉 came as U+F389)
+func typingUnits(_ text: String) -> [[UInt16]] {
+    text.unicodeScalars.map { Array(String($0).utf16) }
+}
+
+/// Types a text as key presses and releases without modifier flags, at the session tap robotjs
+/// used. Made without explicit flags, its events took the session's modifier state: after cmd+n
+/// every character arrived as a Command shortcut and nothing was typed (measured on 27.2).
+func type(_ text: String, delayMs: UInt32) throws {
+    let presses = typingUnits(text)
+    for (index, units) in presses.enumerated() {
+        if index > 0 && delayMs > 0 { usleep(delayMs * 1000) }
+        for down in [true, false] {
+            guard let event = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: down) else {
+                throw CommandError(reason: "typed \(index) of \(presses.count) characters, then no key event could be made")
+            }
+            event.flags = []
+            units.withUnsafeBufferPointer { event.keyboardSetUnicodeString(stringLength: $0.count, unicodeString: $0.baseAddress) }
+            event.post(tap: .cgSessionEventTap)
         }
     }
 }
@@ -182,15 +249,15 @@ func windowListJSON() -> String {
         let name = window["kCGWindowName"] as? String ?? ""
         let layer = window["kCGWindowLayer"] as? Int ?? -1
         let windowId = window["kCGWindowNumber"] as? Int ?? 0
-        let bounds = window["kCGWindowBounds"] as? [String: Any] ?? [:]
         if layer == 0 && !name.isEmpty {
+            let bounds = wholeBounds(window)
             results.append(WindowEntry(
                 processName: owner,
                 title: name,
-                x: bounds["X"] as? Int ?? 0,
-                y: bounds["Y"] as? Int ?? 0,
-                width: Int(bounds["Width"] as? Double ?? 0),
-                height: Int(bounds["Height"] as? Double ?? 0),
+                x: bounds.x,
+                y: bounds.y,
+                width: bounds.width,
+                height: bounds.height,
                 isFocused: isFocused(windowId: windowId, owner: owner, focus: focus, frontApp: frontApp),
                 windowId: windowId
             ))
@@ -235,18 +302,20 @@ func displaysJSON() -> String {
     return String(decoding: data, as: UTF8.self)
 }
 
-/// Activates the first regular app whose name contains the search term, ignoring case
+/// Activates the regular app a name means, as matchApp chooses it
 func activate(_ searchTerm: String) -> String {
-    // Compared like matchApp, so "System Settings" finds "System\u{AD}einstellungen" here too
-    let term = comparable(searchTerm)
-    guard !term.isEmpty else { return "not found" }
-    for app in NSWorkspace.shared.runningApplications where app.activationPolicy == .regular {
-        if appNames(app).contains(where: { comparable($0).contains(term) }) {
-            app.activate()
-            return "focused"
-        }
+    // Chosen as desktop_read_ui chooses (matchApp): the first app containing the term brought
+    // "Code - Insiders" to the front for "Code" whenever it ran longer than VS Code
+    let apps = NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular }
+    switch matchApp(apps.map(appNames), searchTerm) {
+    case .found(let index):
+        apps[index].activate()
+        return "focused"
+    case .none:
+        return "not found"
+    case .several(let names):
+        return "several \(names.joined(separator: ", "))"
     }
-    return "not found"
 }
 
 // MARK: - Accessibility tree
@@ -435,28 +504,50 @@ func matchWindow(_ candidates: [WindowCandidate], title: String, frame: CGRect) 
     return placed.count == 1 ? placed[0] : nil
 }
 
-/// Index of the CoreGraphics window that shows an accessibility window: title and frame first,
-/// then the frame if only one window has it. Unlike matchWindow never by title alone, which would
-/// count a minimized window as on screen next to an on-screen one of the same title.
-func matchOnScreen(_ candidates: [WindowCandidate], title: String, frame: CGRect) -> Int? {
+/// Which CoreGraphics window shows an accessibility window: its index, none, or several that the
+/// frame does not tell apart
+enum OnScreenMatch: Equatable {
+    case window(Int)
+    case none
+    case several
+}
+
+/// The CoreGraphics window that shows an accessibility window: title and frame first, then the
+/// frame if only one window has it. Unlike matchWindow never by title alone, which would count a
+/// minimized window as on screen next to an on-screen one of the same title.
+func matchOnScreen(_ candidates: [WindowCandidate], title: String, frame: CGRect) -> OnScreenMatch {
     func near(_ other: CGRect) -> Bool {
         abs(other.minX - frame.minX) <= 1 && abs(other.minY - frame.minY) <= 1
             && abs(other.width - frame.width) <= 1 && abs(other.height - frame.height) <= 1
     }
-    if let index = candidates.firstIndex(where: { $0.title == title && near($0.frame) }) { return index }
+    if let index = candidates.firstIndex(where: { $0.title == title && near($0.frame) }) { return .window(index) }
     let placed = candidates.indices.filter { near(candidates[$0].frame) }
-    return placed.count == 1 ? placed[0] : nil
+    switch placed.count {
+    case 0: return .none
+    case 1: return .window(placed[0])
+    default: return .several
+    }
 }
 
 func cgBounds(_ info: [String: Any]) -> CGRect {
     (info[kCGWindowBounds as String] as? NSDictionary).flatMap { CGRect(dictionaryRepresentation: $0 as CFDictionary) } ?? .zero
 }
 
+/// A window's bounds in whole points, as the window list reports them. The values are CGFloats;
+/// read as Int, one with a fraction came out nil and so 0. The origin is rounded down, also left
+/// of or above the main display, where it is negative
+func wholeBounds(_ info: [String: Any]) -> (x: Int, y: Int, width: Int, height: Int) {
+    let frame = cgBounds(info)
+    return (Int(frame.minX.rounded(.down)), Int(frame.minY.rounded(.down)), Int(frame.width), Int(frame.height))
+}
+
 /// The one of the app's on-screen CoreGraphics windows that shows an accessibility window
 /// (matchOnScreen): its window ID and its title in the window list (empty without Screen
 /// Recording), nil where none does. Throws where the window's frame or the window list cannot be
-/// read. The list holds all layers, so a floating panel counts, and frames and owners need no
-/// Screen Recording permission, only titles do.
+/// read, and where several of the app's windows have the frame and no title tells them apart
+/// (two maximized windows without Screen Recording): the window may be either, or lie on another
+/// Space behind both. The list holds all layers, so a floating panel counts, and frames and owners
+/// need no Screen Recording permission, only titles do.
 func onScreenWindow(of window: AXUIElement, title: String, pid: pid_t) throws -> (id: Int, title: String)? {
     guard let origin = pointValue(attribute(window, kAXPositionAttribute)),
           let size = sizeValue(attribute(window, kAXSizeAttribute)),
@@ -465,9 +556,15 @@ func onScreenWindow(of window: AXUIElement, title: String, pid: pid_t) throws ->
     }
     let own = list.filter { ($0[kCGWindowOwnerPID as String] as? Int) == Int(pid) }
     let candidates = own.map { WindowCandidate(title: $0[kCGWindowName as String] as? String ?? "", frame: cgBounds($0)) }
-    guard let index = matchOnScreen(candidates, title: title, frame: CGRect(origin: origin, size: size)),
-          let id = own[index][kCGWindowNumber as String] as? Int else { return nil }
-    return (id, candidates[index].title)
+    switch matchOnScreen(candidates, title: title, frame: CGRect(origin: origin, size: size)) {
+    case .window(let index):
+        guard let id = own[index][kCGWindowNumber as String] as? Int else { return nil }
+        return (id, candidates[index].title)
+    case .none:
+        return nil
+    case .several:
+        throw CommandError(reason: "several of the app's windows have the window's frame")
+    }
 }
 
 /// The title active reports: the Accessibility API's, else the paired window's in the window list,
@@ -815,18 +912,60 @@ func selftest() -> [String] {
     // Whether an accessibility window is on screen: one of the app's on-screen CoreGraphics windows
     // (all layers) has its frame. A title alone must not do: a minimized "Unbenannt" next to an
     // on-screen "Unbenannt" would count as on screen.
-    func expectOnScreen(_ what: String, _ candidates: [WindowCandidate], _ title: String, _ frame: CGRect, _ expected: Int?) {
+    func expectOnScreen(_ what: String, _ candidates: [WindowCandidate], _ title: String, _ frame: CGRect, _ expected: OnScreenMatch) {
         let found = matchOnScreen(candidates, title: title, frame: frame)
-        if found != expected {
-            failures.append("on screen \(what): got \(found.map(String.init) ?? "none"), expected \(expected.map(String.init) ?? "none")")
+        if found != expected { failures.append("on screen \(what): got \(found), expected \(expected)") }
+    }
+    expectOnScreen("same title elsewhere", [WindowCandidate(title: "Unbenannt", frame: right)], "Unbenannt", left, .none)
+    expectOnScreen("title and frame", twins, "Unbenannt", right, .window(1))
+    expectOnScreen("frame without titles (no Screen Recording)",
+                   [WindowCandidate(title: "", frame: left), WindowCandidate(title: "", frame: right)], "Notizen", right, .window(1))
+    // Two maximized windows of one app without Screen Recording: the window may be either, or lie on
+    // another Space behind both, so whether it is on screen cannot be told
+    expectOnScreen("a frame two untitled windows share", [WindowCandidate(title: "", frame: left),
+                                                          WindowCandidate(title: "", frame: left)], "Notizen", left, .several)
+
+    // A window's bounds in the window list are CGFloats: read as Int, a value with a fraction
+    // becomes nil, and so 0, which puts an image-ID click on a window screenshot far off
+    func expectWhole(_ what: String, _ frame: CGRect, _ expected: (Int, Int, Int, Int)) {
+        let found = wholeBounds([kCGWindowBounds as String: frame.dictionaryRepresentation])
+        if found != expected { failures.append("window bounds \(what): got \(found), expected \(expected)") }
+    }
+    expectWhole("in whole points", CGRect(x: 224, y: 121, width: 586, height: 488), (224, 121, 586, 488))
+    expectWhole("on half points", CGRect(x: 607.5, y: 150.5, width: 586.5, height: 488.5), (607, 150, 586, 488))
+    expectWhole("left of the main display", CGRect(x: -1200.5, y: -0.5, width: 800, height: 600), (-1201, -1, 800, 600))
+
+    // How a key press releases its modifiers: one flagsChanged per modifier, the last with no flags
+    func expectRelease(_ what: String, _ flags: CGEventFlags, _ expected: [(CGKeyCode, UInt64)]) {
+        let found = releaseSteps(flags).map { ($0.keyCode, $0.flags.rawValue) }
+        if !found.elementsEqual(expected, by: ==) { failures.append("release \(what): got \(found), expected \(expected)") }
+    }
+    let arrow: CGEventFlags = [.maskNumericPad, .maskSecondaryFn]
+    expectRelease("of cmd", .maskCommand, [(55, 0)])
+    expectRelease("of cmd+shift", [.maskCommand, .maskShift], [(55, CGEventFlags.maskShift.rawValue), (56, 0)])
+    expectRelease("of ctrl+left", arrow.union(.maskControl), [(59, 0)])
+    expectRelease("of a bare arrow key", arrow, [(56, 0)])
+    expectRelease("of a key without flags", [], [])
+
+    // Which key events type a text: one scalar each, a surrogate pair in one event
+    let units = typingUnits("Gü🎉")
+    if units != [[0x47], [0xFC], [0xD83C, 0xDF89]] { failures.append("typing units of Gü🎉: got \(units)") }
+
+    // Malformed type lines are refused before any event is made
+    func expectRefused(_ line: String, _ reason: String) {
+        do {
+            _ = try run(line)
+            failures.append("\"\(line)\" was accepted")
+        } catch let error as CommandError {
+            if !error.reason.contains(reason) { failures.append("\"\(line)\": \(error.reason)") }
+        } catch {
+            failures.append("\"\(line)\": \(error)")
         }
     }
-    expectOnScreen("same title elsewhere", [WindowCandidate(title: "Unbenannt", frame: right)], "Unbenannt", left, nil)
-    expectOnScreen("title and frame", twins, "Unbenannt", right, 1)
-    expectOnScreen("frame without titles (no Screen Recording)",
-                   [WindowCandidate(title: "", frame: left), WindowCandidate(title: "", frame: right)], "Notizen", right, 1)
-    expectOnScreen("a frame two untitled windows share", [WindowCandidate(title: "", frame: left),
-                                                          WindowCandidate(title: "", frame: left)], "Notizen", left, nil)
+    expectRefused("type QQ==", "type needs")
+    expectRefused("type !!! 0", "base64")
+    expectRefused("type QQ== 4294968", "at most 1000 ms")
+    expectRefused("type QQ== -1", "out of range")
 
     // What an answer about the keyboard focus means: nothing focused only for kAXErrorNoValue;
     // every other error must make a guarded input refuse, not pass
@@ -895,6 +1034,18 @@ func run(_ line: String) throws -> String? {
         try key(try integer(parts, 1, as: CGKeyCode.self),
                 flags: CGEventFlags(rawValue: try integer(parts, 2, as: UInt64.self)),
                 repeat: try integer(parts, 3, as: Int.self))
+    case "release":
+        guard parts.count == 2 else { throw CommandError(reason: "release needs <flags>") }
+        release(CGEventFlags(rawValue: try integer(parts, 1, as: UInt64.self)), at: .cgSessionEventTap)
+    case "type":
+        guard parts.count == 3 else { throw CommandError(reason: "type needs <base64 text> <delayMs>") }
+        guard let data = Data(base64Encoded: String(parts[1])), let text = String(data: data, encoding: .utf8) else {
+            throw CommandError(reason: "type needs its text as base64 encoded UTF-8")
+        }
+        // CoDriver pauses 0 or 50 ms; a larger number would overflow usleep's microseconds
+        let delayMs = try integer(parts, 2, as: UInt32.self)
+        guard delayMs <= 1000 else { throw CommandError(reason: "type pauses at most 1000 ms between characters") }
+        try type(text, delayMs: delayMs)
     default:
         throw CommandError(reason: "unknown command \(parts.first ?? "(empty)")")
     }

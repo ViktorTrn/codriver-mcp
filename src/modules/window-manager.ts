@@ -211,9 +211,12 @@ export class WindowManager {
 
   private async focusByProcessName(title: string): Promise<void> {
     // The title goes in as an argument, never into source code
-    const stdout = await macHelper.query(['activate', title]);
-    if (stdout.trim() === 'not found') {
+    const answer = (await macHelper.query(['activate', title])).trim();
+    if (answer === 'not found') {
       throw new Error(`No app matching "${title}" found. Accessibility permission may be needed for window-level focus.`);
+    }
+    if (answer.startsWith('several ')) {
+      throw new Error(`Several apps match "${title}": ${answer.slice('several '.length)}. Name one of them exactly.`);
     }
   }
 

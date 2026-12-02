@@ -318,6 +318,22 @@ describe('MacHelper', () => {
       expect((await outcome)?.message).toContain('did not answer');
       expect(helpers[0]!.kill).toHaveBeenCalled();
     });
+
+    // A type command carries the text, a password perhaps; base64 is no secret
+    it('should name only the command, not its arguments, when the helper does not answer', async () => {
+      vi.useFakeTimers();
+      const helpers = fakeHelpers();
+      const secret = Buffer.from('hunter2', 'utf8').toString('base64');
+
+      const outcome = new MacHelper().send(`type ${secret} 0`, 10).then(() => null, (error: Error) => error);
+      await received(helpers, 0, [`type ${secret} 0`]);
+      await vi.advanceTimersByTimeAsync(10_000);
+      vi.useRealTimers();
+
+      const message = (await outcome)?.message ?? '';
+      expect(message).toContain('did not answer "type"');
+      expect(message).not.toContain(secret);
+    });
   });
 
   // Lookups that only add information must not wait for a compile, a start or another command

@@ -337,7 +337,7 @@ CoDriver MCP Server (Node.js/TypeScript)
 | MCP SDK | @modelcontextprotocol/sdk v1.32 | same | same |
 | Screenshots | `screencapture` (system tool) + sharp | GDI in `scripts/win_helper.cs`, compiled by PowerShell at start (no helper exe, antivirus-safe) + sharp | screenshot-desktop (ImageMagick `import`, xrandr) + sharp |
 | Mouse Input | Swift/CGEvent | @jitsi/robotjs, cursor via `SetCursorPos` | @jitsi/robotjs (XTest) |
-| Keyboard Input | @jitsi/robotjs | @jitsi/robotjs for keys, `SendInput` in the C# helper for text | @jitsi/robotjs for keys, `xdotool type` for text |
+| Keyboard Input | @jitsi/robotjs for keys, Swift/CGEvent for arrow keys and text | @jitsi/robotjs for keys, `SendInput` in the C# helper for text | @jitsi/robotjs for keys, `xdotool type` for text |
 | Accessibility | Accessibility API (AXUIElement) in the same Swift helper | UI Automation (System.Windows.Automation) in the same C# helper | AT-SPI via `scripts/atspi_tree.py` (pyatspi) |
 | Window Management | Swift/CoreGraphics | Win32 P/Invoke in the same C# helper | wmctrl, xdotool, xwininfo, xprop |
 | App Launcher | AppleScript / osascript | PowerShell (Start-Process / Stop-Process) | gtk-launch, pgrep, wmctrl |
