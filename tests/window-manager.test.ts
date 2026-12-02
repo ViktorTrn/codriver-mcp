@@ -10,9 +10,10 @@ vi.mock('node:fs/promises', () => ({
   readFile: vi.fn(),
 }));
 
-// macOS lists windows and activates apps through one-shot runs of the Swift helper
+// macOS lists windows and activates apps through one-shot runs of the Swift helper, and asks the
+// long-running one for the active window
 vi.mock('../src/modules/mac-helper.js', () => ({
-  macHelper: { query: vi.fn() },
+  macHelper: { query: vi.fn(), request: vi.fn(), isIdle: vi.fn(() => true), wake: vi.fn() },
 }));
 
 // Windows asks the long-running C# helper
@@ -31,6 +32,7 @@ import type { Responder } from './helpers/linux.js';
 const mockExecFile = vi.mocked(execFile);
 const mockReadFile = vi.mocked(readFile);
 const mockQuery = vi.mocked(macHelper.query);
+const mockMacRequest = vi.mocked(macHelper.request);
 const mockRequest = vi.mocked(winHelper.request);
 
 function mockExecSuccess(stdout: string) {
@@ -122,6 +124,63 @@ describe('WindowManager', () => {
         mockQuery.mockRejectedValue(new Error('CoDriver could not build its macOS helper: boom'));
 
         await expect(wm.listWindows()).rejects.toThrow('Failed to list windows: CoDriver could not build');
+      });
+    });
+
+    describe('getActiveWindow', () => {
+      // The Accessibility API answers fresh in a process that waits on stdin, unlike AppKit's
+      // frontmost app, so the long-running helper can answer (measured)
+      it('should ask the long-running helper for the window with the keyboard focus, not list all windows', async () => {
+        mockMacRequest.mockResolvedValue('{"id":91,"title":"Unbenannt","processName":"TextEdit"}');
+
+        await expect(wm.getActiveWindow()).resolves.toEqual({ id: 91, title: 'Unbenannt', processName: 'TextEdit' });
+        expect(mockMacRequest).toHaveBeenCalledWith('active');
+        expect(mockQuery).not.toHaveBeenCalled();
+      });
+
+      it('should return null when the app with the keyboard focus has no focused window', async () => {
+        mockMacRequest.mockResolvedValue('null');
+
+        await expect(wm.getActiveWindow()).resolves.toBeNull();
+      });
+
+      // A window the on-screen list does not show (or not with its frame) has no window ID
+      it('should pass on a focused window without an ID, and one without a title', async () => {
+        mockMacRequest.mockResolvedValue('{"title":"","processName":"TextEdit"}');
+
+        await expect(wm.getActiveWindow()).resolves.toEqual({ title: '', processName: 'TextEdit' });
+      });
+
+      it('should fail with the helper\'s reason when it cannot tell', async () => {
+        mockMacRequest.mockRejectedValue(new Error('CoDriver: the app with the keyboard focus cannot be read (AX error -25204)'));
+
+        await expect(wm.getActiveWindow()).rejects.toThrow('AX error -25204');
+      });
+
+      // As on Windows: a lookup that only adds information never waits
+      it('should ask with a short timeout when the lookup is only wanted if the helper is idle', async () => {
+        mockMacRequest.mockResolvedValue('null');
+
+        await wm.getActiveWindow({ ifIdle: true });
+
+        expect(mockMacRequest).toHaveBeenCalledWith('active', 3000);
+      });
+
+      it('should not wait for a helper that is busy or not running in that case, only wake it', async () => {
+        vi.mocked(macHelper.isIdle).mockReturnValueOnce(false);
+
+        await expect(wm.getActiveWindow({ ifIdle: true })).rejects.toThrow('not idle');
+        expect(macHelper.wake).toHaveBeenCalled();
+        expect(mockMacRequest).not.toHaveBeenCalled();
+      });
+
+      it('should wait for the answer when it is required', async () => {
+        vi.mocked(macHelper.isIdle).mockReturnValue(false);
+        mockMacRequest.mockResolvedValue('null');
+
+        await expect(wm.getActiveWindow()).resolves.toBeNull();
+        expect(mockMacRequest).toHaveBeenCalledWith('active');
+        vi.mocked(macHelper.isIdle).mockReturnValue(true);
       });
     });
 
@@ -596,6 +655,11 @@ describe('WindowManager', () => {
 
     it('should throw for focusWindow on unsupported platform', async () => {
       await expect(wm.focusWindow('test')).rejects.toThrow('not implemented');
+    });
+
+    it('should throw for getActiveWindow instead of asking the macOS helper', async () => {
+      await expect(wm.getActiveWindow()).rejects.toThrow('not implemented');
+      expect(mockMacRequest).not.toHaveBeenCalled();
     });
   });
 });

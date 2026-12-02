@@ -30,8 +30,12 @@ export interface WindowInfo {
 
 /** The window that currently receives keyboard input */
 export interface ActiveWindow {
-  id: number;
+  /** Absent on macOS where the focused window could not be paired with an on-screen window */
+  id?: number;
+  /** May be empty: a dialog without a title can hold the keyboard focus */
   title: string;
+  /** macOS: the app the window belongs to */
+  processName?: string;
 }
 
 /** Screenshot options */

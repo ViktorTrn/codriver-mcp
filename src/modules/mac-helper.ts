@@ -6,11 +6,13 @@
  * Two ways to use it:
  * - send(): mouse and arrow-key events go to one long-running instance, one command per line
  *   over stdin and one answer per line back. Well under a millisecond per command, where a
- *   swift -e snippet cost about 0.2 s (measured on macOS 27.2).
+ *   swift -e snippet cost about 0.2 s (measured on macOS 27.2). request() asks the same instance
+ *   for an answer: the active window, through the Accessibility API, which stays fresh there.
  * - query(): window list, app activation and the accessibility tree run a fresh instance per call
  *   (about 40 ms to start). A long-running process would see a stale frontmost app: AppKit
  *   refreshes it only on turns of the main run loop, which a helper waiting on stdin never makes
- *   (measured).
+ *   (measured: after unlocking the screen it still reported loginwindow, where the Accessibility
+ *   API in the same process reported Terminal at once).
  */
 
 import { execFile, spawn } from 'node:child_process';
@@ -38,6 +40,9 @@ const ANSWER_TIMEOUT_MS = 5_000;
 /** How long a one-shot query may run */
 const QUERY_TIMEOUT_MS = 10_000;
 
+/** How long wake() waits after it started the helper before it starts it again, however it went */
+const RESTART_PAUSE_MS = 30_000;
+
 /**
  * Helpers of other script versions, and leftovers of interrupted compiles, are removed once
  * unused for this long. Not at once: two CoDriver versions may run side by side (an npm install
@@ -59,7 +64,8 @@ export interface QueryOptions {
 }
 
 interface Pending {
-  resolve: () => void;
+  /** With what the helper answered after "ok", empty for events */
+  resolve: (payload: string) => void;
   reject: (error: Error) => void;
   timer: NodeJS.Timeout;
 }
@@ -71,6 +77,10 @@ export class MacHelper {
   private pending: Pending | null = null;
   /** Commands run one after another, so each one's timeout starts when it is written */
   private queue: Promise<unknown> = Promise.resolve();
+  /** Commands queued or running */
+  private queued = 0;
+  /** When wake() last started the helper (performance.now(), which no clock change moves) */
+  private wokenAt = Number.NEGATIVE_INFINITY;
 
   /** Compile in the background at server start, so the first click does not wait for it */
   prepare(): void {
@@ -83,8 +93,41 @@ export class MacHelper {
    * Run one event command in the long-running helper; resolves once its events are posted.
    * durationMs is how long the command pauses between its events (drag steps, key repeats).
    */
-  send(command: string, durationMs: number): Promise<void> {
-    const result = this.queue.then(() => this.write(command, durationMs));
+  async send(command: string, durationMs: number): Promise<void> {
+    await this.enqueue(command, durationMs + ANSWER_TIMEOUT_MS);
+  }
+
+  /** Ask the long-running helper a question ("active"); resolves with its answer */
+  request(command: string, timeoutMs = ANSWER_TIMEOUT_MS): Promise<string> {
+    return this.enqueue(command, timeoutMs);
+  }
+
+  /**
+   * Whether the helper is running and has nothing to do, so a request would be answered at once.
+   * Lookups that only add information (the active window around input) ask first instead of
+   * waiting for a compile, a start or another command, and call wake() when it is not running.
+   */
+  isIdle(): boolean {
+    return this.child !== null && this.queued === 0;
+  }
+
+  /**
+   * Start the helper in the background unless it runs or wake() started it less than
+   * RESTART_PAUSE_MS ago, however that went: a helper that cannot be built must not be compiled
+   * again on every click. Commands the user asked for always try at once.
+   */
+  wake(): void {
+    if (this.child || performance.now() - this.wokenAt < RESTART_PAUSE_MS) return;
+    this.wokenAt = performance.now();
+    this.helper().catch(() => {});
+  }
+
+  /** Write a command once the previous one is answered, so each one's timeout starts when it is written */
+  private enqueue(command: string, timeoutMs: number): Promise<string> {
+    this.queued++;
+    const result = this.queue
+      .then(() => this.write(command, timeoutMs))
+      .finally(() => this.queued--);
     this.queue = result.catch(() => {});
     return result;
   }
@@ -109,13 +152,13 @@ export class MacHelper {
     }
   }
 
-  private async write(command: string, durationMs: number): Promise<void> {
+  private async write(command: string, timeoutMs: number): Promise<string> {
     const child = await this.helper();
-    return new Promise<void>((resolve, reject) => {
+    return new Promise<string>((resolve, reject) => {
       const timer = setTimeout(() => {
         // A helper that does not answer is stuck: end it, the next command starts a fresh one
         this.stop(child, new Error(`CoDriver: the macOS helper did not answer "${command}".`));
-      }, durationMs + ANSWER_TIMEOUT_MS);
+      }, timeoutMs);
       this.pending = { resolve, reject, timer };
       child.stdin.write(`${command}\n`);
     });
@@ -206,8 +249,8 @@ export class MacHelper {
     if (!pending) return;
     this.pending = null;
     clearTimeout(pending.timer);
-    if (line === 'ok') {
-      pending.resolve();
+    if (line === 'ok' || line.startsWith('ok ')) {
+      pending.resolve(line.slice('ok '.length));
     } else {
       pending.reject(new Error(`CoDriver: ${line.replace(/^error /, '')}`));
     }

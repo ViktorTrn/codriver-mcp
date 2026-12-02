@@ -83,6 +83,8 @@ export function createServer({ indicator }: ServerOptions = {}): McpServer {
   // Active window after the previous input action: undefined = not known, null = none active.
   // desktop_type compares against it to notice focus that moved without CoDriver's doing.
   let lastActiveWindow: ActiveWindow | null | undefined;
+  /** Why the last lookup of the active window failed, for the refusal of expectWindow */
+  let lookupError = '';
 
   // Screenshots whose desktop area is known, by image ID, so that the input tools can take pixels
   // of the image a model sees and CoDriver converts them, whatever their scale
@@ -133,27 +135,25 @@ export function createServer({ indicator }: ServerOptions = {}): McpServer {
   }
 
   /**
-   * Active window, or undefined if it cannot be determined; never fails the calling tool.
-   * required: wait for the answer (expectWindow depends on it). Otherwise the lookup only adds
-   * information, so on Windows it is skipped unless the helper can answer at once.
+   * Active window, or undefined if it cannot be determined (lookupError says why); never fails the
+   * calling tool. required: wait for the answer (expectWindow depends on it). Otherwise the lookup
+   * only adds information, so on Windows and macOS it is skipped unless the helper can answer at once.
    */
   async function lookUpActiveWindow(required = false): Promise<ActiveWindow | null | undefined> {
     try {
       return await windowManager.getActiveWindow({ ifIdle: !required });
-    } catch {
+    } catch (error) {
+      lookupError = error instanceof Error ? error.message : String(error);
       return undefined;
     }
   }
 
   /**
-   * Whether the active window is cheap enough to look up around every input action: two xdotool
-   * calls on Linux, one command of the Windows helper (under 1 ms). macOS lists all windows.
+   * Remember where the focus is after an input action. Cheap on every platform: two xdotool calls
+   * on Linux, one command of the long-running helper on Windows and macOS.
    */
-  const tracksActiveWindow = (): boolean => process.platform === 'linux' || process.platform === 'win32';
-
-  /** Remember where the focus is after an input action, where the lookup is cheap */
   async function rememberActiveWindow(): Promise<void> {
-    if (tracksActiveWindow()) lastActiveWindow = await lookUpActiveWindow();
+    lastActiveWindow = await lookUpActiveWindow();
   }
 
   // === Phase 1: Core Tools ===
@@ -352,17 +352,15 @@ export function createServer({ indicator }: ServerOptions = {}): McpServer {
         await inputController.click({ coordinate: center });
       }
 
-      // Where the lookup is not cheap (macOS lists all windows), only on request
-      const checkWindow = tracksActiveWindow() || expectWindow !== undefined;
-      const before = checkWindow ? await lookUpActiveWindow(expectWindow !== undefined) : undefined;
+      const before = await lookUpActiveWindow(expectWindow !== undefined);
 
       if (expectWindow !== undefined) {
         const title = before?.title;
         if (title === undefined || !title.toLowerCase().includes(expectWindow.toLowerCase())) {
           const actual =
-            before === undefined ? 'the active window could not be determined'
+            before === undefined ? `the active window could not be determined (${lookupError})`
             : before === null ? 'no window is active'
-            : `the active window is "${before.title}"`;
+            : `the active window is ${describeWindow(before)}`;
           return {
             content: [{ type: 'text' as const, text: `Error: Nothing typed. Expected "${expectWindow}", but ${actual}.` }],
             isError: true,
@@ -371,7 +369,7 @@ export function createServer({ indicator }: ServerOptions = {}): McpServer {
       }
 
       const notes: string[] = [];
-      if (before !== undefined && lastActiveWindow !== undefined && before?.id !== lastActiveWindow?.id) {
+      if (before !== undefined && lastActiveWindow !== undefined && !sameWindow(before, lastActiveWindow)) {
         notes.push(
           `Note: the active window changed since the previous action: ${describeWindow(lastActiveWindow)} -> ${describeWindow(before)}.`,
         );
@@ -379,14 +377,14 @@ export function createServer({ indicator }: ServerOptions = {}): McpServer {
 
       await inputController.type({ text, slowly: slowly ?? false });
 
-      const after = checkWindow ? await lookUpActiveWindow() : undefined;
-      if (before !== undefined && after !== undefined && before?.id !== after?.id) {
+      const after = await lookUpActiveWindow();
+      if (before !== undefined && after !== undefined && !sameWindow(before, after)) {
         notes.push(
           `Warning: the active window changed while typing: ${describeWindow(before)} -> ${describeWindow(after)}. ` +
             'Part of the text may have gone to the other window.',
         );
       }
-      if (tracksActiveWindow()) lastActiveWindow = after;
+      lastActiveWindow = after;
 
       const truncated = text.length > 50 ? text.slice(0, 50) + '...' : text;
       const typed = ref ? `Clicked ${ref} and typed: "${truncated}"` : `Typed: "${truncated}"`;
@@ -876,9 +874,23 @@ function describeScreenshot({ width, height, window, area, note }: ScreenshotRes
   return text;
 }
 
-/** Name a window for tool output */
+/**
+ * Whether two lookups found the same active window: by window ID where both have one (a title can
+ * change while the window stays, Terminal's every second); where neither has one (macOS could not
+ * pair it with an on-screen window), by title and app; where only one has one, by app alone, since
+ * a title that differs may just have changed
+ */
+function sameWindow(a: ActiveWindow | null, b: ActiveWindow | null): boolean {
+  if (a === null || b === null) return a === b;
+  if (a.id !== undefined && b.id !== undefined) return a.id === b.id;
+  if (a.id !== undefined || b.id !== undefined) return a.processName === b.processName;
+  return a.title === b.title && a.processName === b.processName;
+}
+
+/** A window for tool output; with its app where known, which names a window without a title */
 function describeWindow(win: ActiveWindow | null): string {
-  return win ? `"${win.title}"` : 'no window';
+  if (!win) return 'no window';
+  return win.processName ? `"${win.title}" (${win.processName})` : `"${win.title}"`;
 }
 
 /** Turn a thrown error into an MCP error result */

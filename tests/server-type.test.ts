@@ -51,8 +51,9 @@ describe('desktop_type active window check', () => {
     vi.unstubAllGlobals();
   });
 
-  // The lookup is cheap there: two xdotool calls on Linux, one helper command on Windows
-  describe.each(['linux', 'win32'])('%s', (platform) => {
+  // The lookup is cheap everywhere: two xdotool calls on Linux, one helper command on Windows and
+  // on macOS (Accessibility API in the long-running helper)
+  describe.each(['linux', 'win32', 'darwin'])('%s', (platform) => {
     beforeEach(() => {
       vi.stubGlobal('process', { ...process, platform });
     });
@@ -93,7 +94,7 @@ describe('desktop_type active window check', () => {
       expect(inputController.type).toHaveBeenCalled();
     });
 
-    it('should look up the active window around input only where that is cheap right now', async () => {
+    it('should look up the active window around input only if the helper can answer at once', async () => {
       const call = await connect();
       mockActive.mockResolvedValue(DIALOG);
 
@@ -188,35 +189,72 @@ describe('desktop_type active window check', () => {
       const { text, isError } = await call('desktop_type', { text: 'hello', expectWindow: 'Tastenkürzel' });
 
       expect(isError).toBe(true);
-      expect(text).toContain('the active window could not be determined');
+      expect(text).toContain('the active window could not be determined (xdotool is not installed)');
       expect(inputController.type).not.toHaveBeenCalled();
     });
   });
 
-  // macOS lists all windows to find the active one, so only on request
+  // macOS names the app, and a window that the window list does not show comes without an ID
   describe('macOS', () => {
     beforeEach(() => {
       vi.stubGlobal('process', { ...process, platform: 'darwin' });
     });
 
-    it('should not look up the active window unless asked to', async () => {
+    it('should tell two windows without an ID apart by title and app', async () => {
       const call = await connect();
+      mockActive.mockResolvedValueOnce({ title: '', processName: 'TextEdit' }); // after desktop_key
+      mockActive.mockResolvedValue({ title: '', processName: 'Finder' });
 
       await call('desktop_key', { key: 'enter' });
       const { text } = await call('desktop_type', { text: 'hello' });
 
-      expect(text).toBe('Typed: "hello"');
-      expect(mockActive).not.toHaveBeenCalled();
+      expect(text).toContain('Note: the active window changed since the previous action: "" (TextEdit) -> "" (Finder).');
     });
 
-    it('should honour expectWindow', async () => {
+    // Pairing with the window list can fail for one of two lookups; a changed title alone (the
+    // spinner) must not then count as another window, only another app
+    it('should go by the app where only one of two windows has an ID', async () => {
       const call = await connect();
-      mockActive.mockResolvedValue(TERMINAL);
+      mockActive.mockResolvedValueOnce({ id: 3, title: '~/Coding — ◑ claude', processName: 'Terminal' }); // before
+      mockActive.mockResolvedValueOnce({ title: '~/Coding — ◐ claude', processName: 'Terminal' }); // after
 
-      const { isError } = await call('desktop_type', { text: 'hello', expectWindow: 'Notepad' });
+      const { text } = await call('desktop_type', { text: 'hello' });
+
+      expect(text).not.toContain('Warning:');
+    });
+
+    it('should go by the ID where both windows have one, also when the title changed', async () => {
+      const call = await connect();
+      // Terminal shows a spinner in its title that changes every second (measured)
+      mockActive.mockResolvedValueOnce({ id: 3, title: '~/Coding — ◑ claude', processName: 'Terminal' });
+      mockActive.mockResolvedValue({ id: 3, title: '~/Coding — ◐ claude', processName: 'Terminal' });
+
+      await call('desktop_key', { key: 'enter' });
+      const { text } = await call('desktop_type', { text: 'hello' });
+
+      expect(text).not.toContain('Note:');
+    });
+
+    // Spotlight has the keyboard focus in front of the document that expectWindow names: a window
+    // without a title of the process Siri (measured on 27.2)
+    it('should name the app of a focused window without a title when refusing', async () => {
+      const call = await connect();
+      mockActive.mockResolvedValue({ id: 34, title: '', processName: 'Siri' });
+
+      const { text, isError } = await call('desktop_type', { text: 'hello', expectWindow: 'Tab M. A.' });
 
       expect(isError).toBe(true);
+      expect(text).toBe('Error: Nothing typed. Expected "Tab M. A.", but the active window is "" (Siri).');
       expect(inputController.type).not.toHaveBeenCalled();
+    });
+
+    it('should name the app of the window that received the text', async () => {
+      const call = await connect();
+      mockActive.mockResolvedValue({ id: 91, title: 'Unbenannt', processName: 'TextEdit' });
+
+      const { text } = await call('desktop_type', { text: 'hello', expectWindow: 'Unbenannt' });
+
+      expect(text).toBe('Typed: "hello" into "Unbenannt" (TextEdit)');
     });
   });
 });

@@ -19,6 +19,12 @@ const execFileAsync = promisify(execFile);
 /** The helper answers "active" in well under 1 ms; this only catches a stuck one */
 const IDLE_LOOKUP_TIMEOUT_MS = 2_000;
 
+/**
+ * macOS answers in under 1 ms too (0.6 ms measured). Above the helper's 2 s Accessibility timeout,
+ * so an app that does not answer gives an error answer instead of a stopped helper.
+ */
+const MAC_IDLE_LOOKUP_TIMEOUT_MS = 3_000;
+
 /** Extents as [left, right, top, bottom], the order of _NET_FRAME_EXTENTS */
 type Extents = [number, number, number, number];
 
@@ -78,9 +84,9 @@ export class WindowManager {
 
   /**
    * The window that receives keyboard input, or null if none is active.
-   * Cheap on Linux (two xdotool calls) and Windows (one helper command, well under 1 ms);
-   * macOS lists all windows to find it.
-   * ifIdle: on Windows, fail at once unless the helper can answer right away (see WinHelper.isIdle).
+   * Cheap everywhere: two xdotool calls on Linux, one command of the long-running helper on
+   * Windows and on macOS (Accessibility API).
+   * ifIdle: on Windows and macOS, fail at once unless the helper can answer right away (isIdle).
    */
   async getActiveWindow({ ifIdle = false }: { ifIdle?: boolean } = {}): Promise<ActiveWindow | null> {
     if (process.platform === 'win32') {
@@ -101,8 +107,22 @@ export class WindowManager {
       const id = await this.activeWindowIdLinux();
       return id === null ? null : { id, title: await this.windowTitleLinux(id) };
     }
-    const focused = (await this.listWindows()).find((win) => win.isFocused);
-    return focused ? { id: focused.id, title: focused.title } : null;
+    if (process.platform === 'darwin') {
+      // The focused window of the app with the keyboard focus, through the Accessibility API, which
+      // answers fresh in the long-running helper. The window list knew only the frontmost app, took
+      // the first of its titled windows (not a dialog without a title in front of them) and showed
+      // no titles without Screen Recording.
+      if (ifIdle) {
+        // As on Windows: never wait for a compile, a start or another command
+        if (!macHelper.isIdle()) {
+          macHelper.wake();
+          throw new Error('The macOS helper is not idle.');
+        }
+        return JSON.parse(await macHelper.request('active', MAC_IDLE_LOOKUP_TIMEOUT_MS)) as ActiveWindow | null;
+      }
+      return JSON.parse(await macHelper.request('active')) as ActiveWindow | null;
+    }
+    throw new Error(`Active window lookup not implemented for ${process.platform}.`);
   }
 
   // --- macOS Implementation ---

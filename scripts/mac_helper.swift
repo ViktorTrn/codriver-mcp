@@ -3,17 +3,23 @@
 // call, because they were compiled on every call. It runs in one of two ways:
 //
 // Without arguments, as a long-running helper for mouse and key events (CGEvent). One command
-// per line on stdin, answered with one line on stdout once its events are posted: "ok", or
-// "error <reason>". Exits when stdin is closed, so it never outlives the server.
+// per line on stdin, answered with one line on stdout once its events are posted: "ok" (or
+// "ok <answer>"), or "error <reason>". Exits when stdin is closed, so it never outlives the server.
 //
 //   click <x> <y> <left|right|middle> <clicks>    clicks: 1 or 2
 //   drag <fromX> <fromY> <toX> <toY>
 //   scroll <x> <y> <vertical> <horizontal>        in lines; up and right are positive
 //   key <keyCode> <flags> <repeat>                 CGEventFlags as a number
+//   active                                         "ok" and the active window as the query below
+//                                                  prints it: the Accessibility API stays fresh in
+//                                                  this process, unlike AppKit (measured)
 //
 // With arguments, once per query, printing the result:
 //
 //   windows            the on-screen windows as JSON
+//   active             the window with the keyboard focus as JSON ({id?, title, processName}), or
+//                      null where the app with the focus has no focused window; exit code 3
+//                      without the Accessibility permission
 //   displays           the active displays as JSON, main first, bounds in points
 //   activate <name>    activates the first regular app whose name contains <name>: "focused" or "not found"
 //   ui <depth> [<id> | app <name>]
@@ -165,6 +171,11 @@ func windowListJSON() -> String {
         return "[]"
     }
     let frontApp = NSWorkspace.shared.frontmostApplication?.localizedName ?? ""
+    // The mark is secondary: an app that does not answer the Accessibility API must not hold up the
+    // list for the default 6 s per request. Without an answer, or without the Accessibility
+    // permission, the list marks as before.
+    _ = AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 1)
+    let focus = Result<ActiveEntry?, Error> { try activeWindow() }
     var results: [WindowEntry] = []
     for window in windowList {
         let owner = window["kCGWindowOwnerName"] as? String ?? ""
@@ -180,7 +191,7 @@ func windowListJSON() -> String {
                 y: bounds["Y"] as? Int ?? 0,
                 width: Int(bounds["Width"] as? Double ?? 0),
                 height: Int(bounds["Height"] as? Double ?? 0),
-                isFocused: owner == frontApp,
+                isFocused: isFocused(windowId: windowId, owner: owner, focus: focus, frontApp: frontApp),
                 windowId: windowId
             ))
         }
@@ -352,10 +363,43 @@ func readElement(_ element: AXUIElement, depth: Int, maxDepth: Int, budget: Tree
     return entry
 }
 
+/// Whether this process has a connection to the WindowServer yet
+var windowServerConnected = false
+
+/// The system-wide accessibility element, which answers questions about the keyboard focus. Its
+/// requests fail with kAXErrorCannotComplete until the process has a WindowServer connection:
+/// measured on macOS 27.2, 100 of 100 tries over 1.3 s failed without one, and the first try
+/// succeeded after a window list query (or NSApplication.shared; NSWorkspace did not help).
+func systemWideElement() -> AXUIElement {
+    if !windowServerConnected {
+        _ = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID)
+        windowServerConnected = true
+    }
+    return AXUIElementCreateSystemWide()
+}
+
+/// What an accessibility request about the keyboard focus says by its error: kAXErrorNoValue that
+/// nothing has it, any other error that it cannot be told. Measured on 27.2 with Tailscale, a menu
+/// bar app without windows, frontmost: the system-wide element answered kAXErrorNoValue for the
+/// focused app.
+enum FocusKind: Equatable {
+    case found
+    case nothing
+    case unknown
+}
+
+func focusKind(_ error: AXError) -> FocusKind {
+    switch error {
+    case .success: return .found
+    case .noValue: return .nothing
+    default: return .unknown
+    }
+}
+
 /// The focused window of the app that has the keyboard focus, else its main or first window
 func focusedWindow() -> AXUIElement? {
     var app: AXUIElement?
-    if let focused = attribute(AXUIElementCreateSystemWide(), kAXFocusedApplicationAttribute),
+    if let focused = attribute(systemWideElement(), kAXFocusedApplicationAttribute),
        CFGetTypeID(focused) == AXUIElementGetTypeID() {
         app = (focused as! AXUIElement)
     } else if let front = NSWorkspace.shared.frontmostApplication {
@@ -408,25 +452,117 @@ func cgBounds(_ info: [String: Any]) -> CGRect {
     (info[kCGWindowBounds as String] as? NSDictionary).flatMap { CGRect(dictionaryRepresentation: $0 as CFDictionary) } ?? .zero
 }
 
-/// Whether an app's accessibility window is on screen, and its CoreGraphics window ID if so; nil
-/// where that cannot be told. Not on screen: minimized, its app hidden, or on another Space (no
-/// on-screen window of the app has its frame). The list holds all layers, so a floating panel
-/// counts, and frames and owners need no Screen Recording permission, only titles do.
-func placement(of window: AXUIElement, app: NSRunningApplication) -> (onScreen: Bool, windowId: Int?)? {
-    if app.isHidden { return (false, nil) }
-    if (attribute(window, kAXMinimizedAttribute) as? NSNumber)?.boolValue == true { return (false, nil) }
+/// The one of the app's on-screen CoreGraphics windows that shows an accessibility window
+/// (matchOnScreen): its window ID and its title in the window list (empty without Screen
+/// Recording), nil where none does. Throws where the window's frame or the window list cannot be
+/// read. The list holds all layers, so a floating panel counts, and frames and owners need no
+/// Screen Recording permission, only titles do.
+func onScreenWindow(of window: AXUIElement, title: String, pid: pid_t) throws -> (id: Int, title: String)? {
     guard let origin = pointValue(attribute(window, kAXPositionAttribute)),
           let size = sizeValue(attribute(window, kAXSizeAttribute)),
           let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+        throw CommandError(reason: "the window's frame or the window list cannot be read")
+    }
+    let own = list.filter { ($0[kCGWindowOwnerPID as String] as? Int) == Int(pid) }
+    let candidates = own.map { WindowCandidate(title: $0[kCGWindowName as String] as? String ?? "", frame: cgBounds($0)) }
+    guard let index = matchOnScreen(candidates, title: title, frame: CGRect(origin: origin, size: size)),
+          let id = own[index][kCGWindowNumber as String] as? Int else { return nil }
+    return (id, candidates[index].title)
+}
+
+/// The title active reports: the Accessibility API's, else the paired window's in the window list,
+/// which desktop_windows shows. TextEdit's save sheet has none in the Accessibility API, but the
+/// window list calls it "Sichern" (measured on 27.2).
+func shownTitle(ax: String, listed: String?) -> String {
+    ax.isEmpty ? listed ?? "" : ax
+}
+
+/// Whether an app's accessibility window is on screen, and its CoreGraphics window ID if so; nil
+/// where that cannot be told. Not on screen: minimized, its app hidden, or on another Space (no
+/// on-screen window of the app has its frame).
+func placement(of window: AXUIElement, app: NSRunningApplication) -> (onScreen: Bool, windowId: Int?)? {
+    if app.isHidden { return (false, nil) }
+    if (attribute(window, kAXMinimizedAttribute) as? NSNumber)?.boolValue == true { return (false, nil) }
+    let title = attribute(window, kAXTitleAttribute) as? String ?? ""
+    do {
+        let shown = try onScreenWindow(of: window, title: title, pid: app.processIdentifier)
+        return (shown != nil, shown?.id)
+    } catch {
         return nil
     }
-    let own = list.filter { ($0[kCGWindowOwnerPID as String] as? Int) == Int(app.processIdentifier) }
-    let candidates = own.map { WindowCandidate(title: $0[kCGWindowName as String] as? String ?? "", frame: cgBounds($0)) }
-    let title = attribute(window, kAXTitleAttribute) as? String ?? ""
-    guard let index = matchOnScreen(candidates, title: title, frame: CGRect(origin: origin, size: size)) else {
-        return (false, nil)
+}
+
+struct ActiveEntry: Encodable {
+    /// The CoreGraphics window ID, where an on-screen window of the app shows the window
+    let id: Int?
+    /// Empty for a window without a title, such as many dialogs
+    let title: String
+    let processName: String
+}
+
+/// The window that receives keyboard input: the focused window of the app the system-wide element
+/// names as having the keyboard focus. nil where nothing has the focus or the app with it has no
+/// focused window (a menu bar app). Throws where it cannot be told, so a caller that guards input
+/// refuses instead of guessing. On the lock screen it is loginwindow's window (measured). The
+/// public Accessibility API has no window IDs; the ID comes from pairing the window with the app's
+/// on-screen windows (onScreenWindow). Measured on 27.2: with TextEdit's save sheet open the
+/// focused window is the sheet (AXSheet), not the document; with Spotlight open it is a system
+/// dialog of the process "Siri", while NSWorkspace and the topmost window still named TextEdit.
+func activeWindow() throws -> ActiveEntry? {
+    var app: AnyObject?
+    let appError = AXUIElementCopyAttributeValue(systemWideElement(), kAXFocusedApplicationAttribute as CFString, &app)
+    switch focusKind(appError) {
+    case .nothing: return nil
+    case .unknown: throw CommandError(reason: "the app with the keyboard focus cannot be read (AX error \(appError.rawValue))")
+    case .found: break
     }
-    return (true, own[index][kCGWindowNumber as String] as? Int)
+    guard let app, CFGetTypeID(app) == AXUIElementGetTypeID() else {
+        throw CommandError(reason: "the app with the keyboard focus cannot be read")
+    }
+    let appElement = app as! AXUIElement
+    var focused: AnyObject?
+    let windowError = AXUIElementCopyAttributeValue(appElement, kAXFocusedWindowAttribute as CFString, &focused)
+    switch focusKind(windowError) {
+    case .nothing: return nil
+    case .unknown: throw CommandError(reason: "the focused window cannot be read (AX error \(windowError.rawValue))")
+    case .found: break
+    }
+    guard let focused, CFGetTypeID(focused) == AXUIElementGetTypeID() else {
+        throw CommandError(reason: "the focused window cannot be read")
+    }
+    let window = focused as! AXUIElement
+    var pid: pid_t = 0
+    AXUIElementGetPid(appElement, &pid)
+    // A window without a title has an empty one, none (kAXErrorNoValue) or no such attribute; any
+    // other error (an app that stopped answering) must not pass for a window without a title
+    var titleValue: AnyObject?
+    let titleError = AXUIElementCopyAttributeValue(window, kAXTitleAttribute as CFString, &titleValue)
+    if focusKind(titleError) == .unknown && titleError != .attributeUnsupported {
+        throw CommandError(reason: "the focused window's title cannot be read (AX error \(titleError.rawValue))")
+    }
+    let title = titleValue as? String ?? ""
+    let processName = attribute(appElement, kAXTitleAttribute) as? String
+        ?? NSRunningApplication(processIdentifier: pid)?.localizedName ?? "process \(pid)"
+    // Without a paired window it still guards input by its title from the Accessibility API
+    let shown = try? onScreenWindow(of: window, title: title, pid: pid)
+    return ActiveEntry(id: shown?.id, title: shownTitle(ax: title, listed: shown?.title), processName: processName)
+}
+
+/// `active`: the window with the keyboard focus as JSON, or null
+func activeJSON() throws -> String {
+    guard let entry = try activeWindow() else { return "null" }
+    return String(decoding: try JSONEncoder().encode(entry), as: UTF8.self)
+}
+
+/// Whether the window list marks a window as focused: the window with the keyboard focus where the
+/// Accessibility API tells it, so none where no window has the focus or the focused one is not a
+/// listed window (a dialog without a title). Where it cannot tell (no permission), every window of
+/// the frontmost app, as the list did before.
+func isFocused(windowId: Int, owner: String, focus: Result<ActiveEntry?, Error>, frontApp: String) -> Bool {
+    switch focus {
+    case .success(let active): return active?.id == windowId
+    case .failure: return owner == frontApp
+    }
 }
 
 /// The accessibility window behind a CoreGraphics window ID, as the window list reports it
@@ -691,6 +827,43 @@ func selftest() -> [String] {
                    [WindowCandidate(title: "", frame: left), WindowCandidate(title: "", frame: right)], "Notizen", right, 1)
     expectOnScreen("a frame two untitled windows share", [WindowCandidate(title: "", frame: left),
                                                           WindowCandidate(title: "", frame: left)], "Notizen", left, nil)
+
+    // What an answer about the keyboard focus means: nothing focused only for kAXErrorNoValue;
+    // every other error must make a guarded input refuse, not pass
+    func expectFocus(_ error: AXError, _ expected: FocusKind) {
+        let found = focusKind(error)
+        if found != expected { failures.append("focus answer \(error.rawValue): got \(found), expected \(expected)") }
+    }
+    expectFocus(.success, .found)
+    expectFocus(.noValue, .nothing)
+    expectFocus(.cannotComplete, .unknown)
+    expectFocus(.apiDisabled, .unknown)
+
+    // Which listed windows the window list marks as focused: one, not every window of the app
+    let dialogFocused = ActiveEntry(id: 7, title: "", processName: "TextEdit")
+    func expectFocused(_ what: String, _ windowId: Int, _ owner: String, _ focus: Result<ActiveEntry?, Error>, _ expected: Bool) {
+        if isFocused(windowId: windowId, owner: owner, focus: focus, frontApp: "TextEdit") != expected {
+            failures.append("focused mark \(what): expected \(expected)")
+        }
+    }
+    expectFocused("the focused window", 7, "TextEdit", .success(dialogFocused), true)
+    expectFocused("another window of the focused app", 8, "TextEdit", .success(dialogFocused), false)
+    expectFocused("nothing focused", 8, "TextEdit", .success(nil), false)
+    expectFocused("a focused window without an ID", 0, "TextEdit",
+                  .success(ActiveEntry(id: nil, title: "", processName: "TextEdit")), false)
+    expectFocused("no answer, a window of the frontmost app", 8, "TextEdit", .failure(CommandError(reason: "no permission")), true)
+    expectFocused("no answer, a window of another app", 9, "Safari", .failure(CommandError(reason: "no permission")), false)
+
+    // The title active reports: TextEdit's save sheet has none in the Accessibility API, but the
+    // window list, and so desktop_windows, calls it "Sichern" (measured on 27.2)
+    func expectTitle(_ what: String, _ ax: String, _ listed: String?, _ expected: String) {
+        let found = shownTitle(ax: ax, listed: listed)
+        if found != expected { failures.append("title \(what): got \"\(found)\", expected \"\(expected)\"") }
+    }
+    expectTitle("of a sheet, from the window list", "", "Sichern", "Sichern")
+    expectTitle("from the Accessibility API first", "Ohne Titel", "Ohne Titel - Bearbeitet", "Ohne Titel")
+    expectTitle("without a paired window", "", nil, "")
+    expectTitle("without Screen Recording (no listed titles)", "", "", "")
     return failures
 }
 
@@ -699,9 +872,13 @@ func oneLine(_ text: String) -> String {
     text.components(separatedBy: CharacterSet(charactersIn: "\r\n\u{2028}\u{2029}")).joined(separator: " ")
 }
 
-func run(_ line: String) throws {
+/// Run one command of the long-running helper; returns the answer of a question (active), nil for events
+func run(_ line: String) throws -> String? {
     let parts = line.split(separator: " ")
     switch parts.first {
+    case "active":
+        guard parts.count == 1 else { throw CommandError(reason: "active takes no arguments") }
+        return try activeJSON()
     case "click":
         guard parts.count == 5 else { throw CommandError(reason: "click needs <x> <y> <button> <clicks>") }
         try click(at: try point(parts, 1), button: parts[3], clicks: try integer(parts, 4, as: Int.self))
@@ -721,6 +898,7 @@ func run(_ line: String) throws {
     default:
         throw CommandError(reason: "unknown command \(parts.first ?? "(empty)")")
     }
+    return nil
 }
 
 // One-shot query
@@ -729,6 +907,16 @@ if let query = arguments.first {
     switch (query, arguments.count) {
     case ("windows", 1):
         print(windowListJSON())
+    case ("active", 1):
+        // Without the permission every request fails without saying why
+        guard AXIsProcessTrusted() else { fail("accessibility permission not granted", code: 3) }
+        do {
+            print(try activeJSON())
+        } catch let error as CommandError {
+            fail(error.reason, code: 1)
+        } catch {
+            fail("\(error)", code: 1)
+        }
     case ("activate", 2):
         print(activate(arguments[1]))
     case ("displays", 1):
@@ -740,17 +928,23 @@ if let query = arguments.first {
         print(failures.isEmpty ? "ok" : failures.joined(separator: "\n"))
         exit(failures.isEmpty ? 0 : 1)
     default:
-        FileHandle.standardError.write(Data("usage: mac_helper [windows | displays | activate <name> | ui <depth> [<windowId> | app <name>] | selftest]\n".utf8))
+        FileHandle.standardError.write(Data("usage: mac_helper [windows | active | displays | activate <name> | ui <depth> [<windowId> | app <name>] | selftest]\n".utf8))
         exit(2)
     }
     exit(0)
 }
 
 // Long-running event loop
+// The server waits 5 s for an answer; an app that does not answer the Accessibility API must not
+// take all of it (the default timeout is 6 s per request). 2 s, as the tree read uses.
+_ = AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 2)
 while let line = readLine() {
     do {
-        try run(line)
-        print("ok")
+        if let answer = try run(line) {
+            print("ok \(oneLine(answer))")
+        } else {
+            print("ok")
+        }
     } catch let error as CommandError {
         print("error \(oneLine(error.reason))")
     } catch {

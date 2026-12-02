@@ -280,6 +280,80 @@ describe('MacHelper', () => {
     });
   });
 
+  describe('request (an answer from the long-running helper)', () => {
+    it('should return what the helper answers after ok, in turn with the events', async () => {
+      const helpers = fakeHelpers();
+      const mac = new MacHelper();
+
+      const click = mac.send('click 1 1 left 1', 10);
+      const active = mac.request('active');
+      await received(helpers, 0, ['click 1 1 left 1']);
+      helpers[0]!.answer('ok');
+      await received(helpers, 0, ['click 1 1 left 1', 'active']);
+      helpers[0]!.answer('ok {"id":91,"title":"Unbenannt","processName":"TextEdit"}');
+
+      await expect(click).resolves.toBeUndefined();
+      await expect(active).resolves.toBe('{"id":91,"title":"Unbenannt","processName":"TextEdit"}');
+    });
+
+    it('should reject with the reason the helper gives', async () => {
+      const helpers = fakeHelpers();
+
+      const active = new MacHelper().request('active');
+      await received(helpers, 0, ['active']);
+      helpers[0]!.answer('error the focused window cannot be read (AX error -25204)');
+
+      await expect(active).rejects.toThrow('AX error -25204');
+    });
+
+    it('should give up after the timeout the caller asks for', async () => {
+      vi.useFakeTimers();
+      const helpers = fakeHelpers();
+
+      const outcome = new MacHelper().request('active', 3000).then(() => null, (error: Error) => error);
+      await received(helpers, 0, ['active']);
+      await vi.advanceTimersByTimeAsync(3000);
+      vi.useRealTimers();
+
+      expect((await outcome)?.message).toContain('did not answer');
+      expect(helpers[0]!.kill).toHaveBeenCalled();
+    });
+  });
+
+  // Lookups that only add information must not wait for a compile, a start or another command
+  describe('isIdle and wake', () => {
+    it('should be idle only while the helper runs with nothing to do', async () => {
+      const helpers = fakeHelpers();
+      const mac = new MacHelper();
+      expect(mac.isIdle()).toBe(false);
+
+      const click = mac.send('click 1 1 left 1', 10);
+      expect(mac.isIdle()).toBe(false);
+      await received(helpers, 0, ['click 1 1 left 1']);
+      expect(mac.isIdle()).toBe(false);
+      helpers[0]!.answer('ok');
+      await click;
+
+      expect(mac.isIdle()).toBe(true);
+    });
+
+    it('should start the helper in the background without a command, at most once in 30 s', async () => {
+      const helpers = fakeHelpers();
+      const mac = new MacHelper();
+
+      mac.wake();
+      await vi.waitFor(() => expect(helpers).toHaveLength(1));
+      expect(helpers[0]!.commands).toEqual([]);
+      expect(mac.isIdle()).toBe(true);
+
+      // Ended (say, after a timeout): the next wake within 30 s does not start it again
+      helpers[0]!.emit('exit', null, 'SIGTERM');
+      mac.wake();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(helpers).toHaveLength(1);
+    });
+  });
+
   describe('send (long-running helper for events)', () => {
     it('should resolve once the helper answers ok', async () => {
       const helpers = fakeHelpers();

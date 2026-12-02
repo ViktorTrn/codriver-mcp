@@ -76,7 +76,8 @@ export function pickWindow(
 
   const [first, ...others] = candidates as [WindowInfo, ...WindowInfo[]];
   if (others.every((w) => w.title.toLowerCase() === first.title.toLowerCase())) {
-    // Per window on Windows and Linux; per app on macOS, where it singles out none of an app's windows
+    // Per window on every platform; on macOS only with the Accessibility permission, without it
+    // every window of the frontmost app is marked and none is singled out
     const focused = candidates.filter((w) => w.isFocused);
     if (focused.length === 1) return { window: focused[0]! };
     const where = (w: WindowInfo) => `(${w.x}, ${w.y}), ${w.width}x${w.height}`;
