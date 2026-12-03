@@ -486,10 +486,12 @@ describe('scripts/win_helper.cs', () => {
   const source = readFileSync(fileURLToPath(new URL('../scripts/win_helper.cs', import.meta.url)), 'utf8');
 
   /** One method of the source, from its signature to its closing brace at class level */
+  // Line ends may be CRLF: git checks the file out so on Windows (core.autocrlf), as in CI
   function method(signature: string): string {
     const start = source.indexOf(signature);
     if (start < 0) return '';
-    return source.slice(start, source.indexOf('\n    }\n', start) + 6);
+    const end = /\r?\n {4}\}\r?\n/.exec(source.slice(start));
+    return end ? source.slice(start, start + end.index + end[0].length) : '';
   }
 
   // Each command keeps the DPI awareness of the per-call PowerShell script it replaces
