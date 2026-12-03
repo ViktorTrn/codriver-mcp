@@ -60,6 +60,16 @@ describe('desktop_key', () => {
     expect(text).toBe('Pressed: ctrl+win+right\nWaited 0.9 s until the desktop switch was complete.');
   });
 
+  // A fraction would press a whole number of times but wait for a desktop between two
+  it('should refuse a repeat that is not a whole number', async () => {
+    const call = await connect();
+
+    const { isError } = await call('desktop_key', { key: 'ctrl+win+right', repeat: 2.5 });
+
+    expect(isError).toBe(true);
+    expect(inputController.key).not.toHaveBeenCalled();
+  });
+
   it('should report a plain key press alone', async () => {
     const call = await connect();
 

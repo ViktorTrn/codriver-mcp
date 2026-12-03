@@ -421,7 +421,7 @@ export function createServer({ indicator }: ServerOptions = {}): McpServer {
       description:
         'Press a key or key combination. ' +
         'Examples: "enter", "ctrl+c", "ctrl+shift+s", "alt+tab", "f5". ' +
-        'On Windows, ctrl+win+left/right (switch the virtual desktop) returns once the switch is complete, after up to 2 s.',
+        'On Windows, ctrl+win+left/right (switch the virtual desktop) returns once the switch is complete, after up to 2 s per desktop, and says which desktop it is on.',
       inputSchema: {
         key: z
           .string()
@@ -430,6 +430,7 @@ export function createServer({ indicator }: ServerOptions = {}): McpServer {
           ),
         repeat: z
           .number()
+          .int()
           .min(1)
           .max(100)
           .optional()

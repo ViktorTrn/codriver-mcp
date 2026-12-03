@@ -67,7 +67,10 @@ const KEY_MAP: Record<string, string> = {
   plus: '+',
 };
 
-/** Longest wait for the end of a virtual desktop switch on Windows (about 0.9 s on Win-Dev) */
+/**
+ * Longest wait for the end of a virtual desktop switch on Windows (0.5 to 1.0 s measured on
+ * Win-Dev); queued switches get as much again each (they ended 1.2 to 1.6 s apart)
+ */
 const DESKTOP_SWITCH_TIMEOUT_MS = 2000;
 
 // Modifier keys that robotjs treats as modifiers in keyTap
@@ -229,11 +232,18 @@ export class InputController {
       return undefined;
     }
 
-    // ctrl+win+left/right: the windows on screen before the switch, whose cloaking marks its end
-    const shown = process.platform === 'win32' && isDesktopSwitch(modifiers, mainKey)
-      ? await this.shownWindows()
-      : undefined;
+    if (process.platform === 'win32' && isDesktopSwitch(modifiers, mainKey)) {
+      return this.switchDesktop(mainKey, modifiers, repeat);
+    }
 
+    await this.pressKeys(mainKey, modifiers, repeat);
+    if (process.platform === 'darwin' && modifiers.length > 0) {
+      await this.releaseMacOS(modifiers);
+    }
+    return undefined;
+  }
+
+  private async pressKeys(mainKey: string, modifiers: string[], repeat: number): Promise<void> {
     for (let i = 0; i < repeat; i++) {
       if (modifiers.length > 0) {
         robot.keyTap(mainKey, modifiers);
@@ -245,38 +255,125 @@ export class InputController {
         await sleep(50);
       }
     }
+  }
 
-    if (process.platform === 'darwin' && modifiers.length > 0) {
-      await this.releaseMacOS(modifiers);
+  /** Settles once the last virtual desktop switch has ended, or would have had time to end */
+  private switchesDone: Promise<void> = Promise.resolve();
+
+  /**
+   * ctrl+win+left/right on Windows: read where the switch starts, press, and wait for its end. One
+   * switch after another: the registry names the desktop before a switch that is still running, and
+   * Windows queues the next press behind it, so a switch read while another runs would aim one
+   * desktop short and report the end of the other. A press that could not wait holds the next
+   * switch for as long as its switches may take; other keys never wait for a switch.
+   */
+  private async switchDesktop(mainKey: string, modifiers: string[], repeat: number): Promise<string> {
+    const previous = this.switchesDone;
+    let done: () => void = () => {};
+    this.switchesDone = new Promise((resolve) => { done = resolve; });
+    let holdMs = 0;
+    try {
+      await previous;
+      const before = await this.beforeSwitch();
+      await this.pressKeys(mainKey, modifiers, repeat);
+      if (before instanceof Error) holdMs = DESKTOP_SWITCH_TIMEOUT_MS * repeat;
+      return await this.awaitDesktopSwitch(before, mainKey, repeat);
+    } finally {
+      if (holdMs > 0) {
+        setTimeout(done, holdMs).unref();
+      } else {
+        done();
+      }
     }
-    return shown === undefined ? undefined : this.awaitDesktopSwitch(shown, repeat);
   }
 
   /**
-   * The windows on screen before a desktop switch, or why they are not known. Like the
-   * active-window lookups, only while the helper is idle: the press is what was asked for, so it
-   * never waits behind a long UI Automation read or a helper start; wake() starts a missing helper
-   * for the next press, at most once in 30 s.
+   * Where a desktop switch starts, as the helper's beforeswitch gives it ("desktop <index> <ids>"
+   * or "windows <handles>"), or why that is not known. Like the active-window lookups, only while
+   * the helper is idle: the press is what was asked for, so it never waits behind a long UI
+   * Automation read or a helper start; wake() starts a missing helper for the next press, at most
+   * once in 30 s.
    */
-  private async shownWindows(): Promise<string | Error> {
+  private async beforeSwitch(): Promise<string | Error> {
     if (!winHelper.isIdle()) {
       winHelper.wake();
       return new Error('the helper was busy or not started');
     }
-    return winHelper.request('shown').catch((error: unknown) => (error instanceof Error ? error : new Error(String(error))));
+    return winHelper.request('beforeswitch')
+      .catch((error: unknown) => (error instanceof Error ? error : new Error(String(error))));
   }
 
   /**
-   * Wait until one of the windows shown before a virtual desktop switch is cloaked. Windows cloaks
-   * the windows of the desktop left behind only when the switch animation ends, about 0.9 s after
-   * ctrl+win+right (measured on Win-Dev); until then a ref of one of them passes the frame check of
-   * locateRef, and the click lands on the desktop switched to. Never throws: the keys went out.
+   * Wait for the end of a virtual desktop switch. Windows cloaks the windows of the desktop left
+   * behind only when the switch animation ends, 0.5 to 1.0 s after the press (measured on Win-Dev);
+   * until then a ref of one of them passes the frame check of locateRef, and the click lands on the
+   * desktop switched to. Never throws: the keys went out.
    */
-  private async awaitDesktopSwitch(shown: string | Error, repeat: number): Promise<string> {
+  private async awaitDesktopSwitch(before: string | Error, mainKey: string, repeat: number): Promise<string> {
     const cannotWait = (reason: string) =>
       `CoDriver could not wait for the end of the desktop switch (${reason}); ` +
       'wait about a second before clicking a ref read before it.';
-    if (shown instanceof Error) return cannotWait(shown.message);
+    if (before instanceof Error) return cannotWait(before.message);
+    const desktop = /^desktop (\d+) ([0-9A-F]{32}(?:,[0-9A-F]{32})*)$/.exec(before);
+    if (desktop) {
+      const ids = desktop[2]!.split(',');
+      const index = Number(desktop[1]);
+      if (index >= ids.length) return cannotWait(`unexpected answer "${before}"`);
+      return this.awaitDesktop(index, ids, mainKey, repeat, cannotWait);
+    }
+    // An empty list comes as "windows " (the answer line keeps its trailing space)
+    const windows = /^windows(?: (.*))?$/.exec(before);
+    if (!windows) return cannotWait(`unexpected answer "${before}"`);
+    return this.awaitCloak(windows[1] ?? '', repeat, cannotWait);
+  }
+
+  /**
+   * Wait until the registry names the desktop the presses go to as the current one, by its ID.
+   * Windows queues the presses (two from the first desktop landed on the third) and a press with no
+   * desktop in its direction switches nothing, so that desktop is known before the press. The value
+   * changed within 40 ms after the last window of the desktop left behind was cloaked in every
+   * measured switch, also when that desktop had no window of its own.
+   */
+  private async awaitDesktop(
+    index: number, ids: string[], mainKey: string, repeat: number, cannotWait: (reason: string) => string,
+  ): Promise<string> {
+    const count = ids.length;
+    const target = Math.min(count - 1, Math.max(0, index + (mainKey === 'right' ? repeat : -repeat)));
+    const switches = Math.abs(target - index);
+    if (switches === 0) {
+      return `There is no desktop to the ${mainKey} of this one (desktop ${index + 1} of ${count}); nothing switched.`;
+    }
+    const goal = `desktop ${target + 1} of ${count}`;
+    const timeoutMs = DESKTOP_SWITCH_TIMEOUT_MS * switches;
+    try {
+      const answer = await winHelper.request('awaitdesktop', [String(timeoutMs), ids[target]!], timeoutMs + 5000);
+      const switched = /^switched (\d+)$/.exec(answer);
+      if (switched) {
+        const which = switches === 1 ? 'the desktop switch was' : `the ${switches} desktop switches were`;
+        const unused = repeat - switches;
+        const rest = unused === 0 ? ''
+          : ` The other ${unused === 1 ? 'press' : `${unused} presses`} had no desktop to go to.`;
+        return `Waited ${(Number(switched[1]) / 1000).toFixed(1)} s until ${which} complete; now on ${goal}.${rest}`;
+      }
+      // The position and count Windows has now: a desktop added or removed during the wait changes both
+      const timedOut = /^timeout (-?\d+) (\d+)$/.exec(answer);
+      if (!timedOut) return cannotWait(`unexpected answer "${answer}"`);
+      const named = Number(timedOut[1]);
+      const where = named >= 0
+        ? `Windows names desktop ${named + 1} of ${timedOut[2]} as the current one`
+        : 'Windows names none of its desktops as the current one';
+      return `The desktop switch to ${goal} did not end within ${timeoutMs / 1000} s: ${where}. ` +
+        'Take a screenshot before pressing again.';
+    } catch (error) {
+      return cannotWait(error instanceof Error ? error.message : String(error));
+    }
+  }
+
+  /**
+   * Where the registry does not name the current desktop: wait until one of the windows shown before
+   * the switch is cloaked, which happens when the first switch ends
+   */
+  private async awaitCloak(shown: string, repeat: number, cannotWait: (reason: string) => string): Promise<string> {
     if (!shown) return cannotWait('no window was shown before it');
     try {
       const answer = await winHelper.request(

@@ -545,10 +545,37 @@ describe('scripts/win_helper.cs', () => {
     expect(method('static bool IsCloaked(')).toMatch(/DwmGetWindowAttribute\(hWnd, DWMWA_CLOAKED/);
   });
 
-  // Windows cloaks the windows of the desktop left behind only when the switch animation ends, so
+  // Windows 11 names the current virtual desktop in the registry, and the value changes after the
+  // last window of the desktop left behind is cloaked (measured on Win-Dev). desktop_key reads where
+  // it stands before the switch and waits until the registry names the desktop it goes to, by its
+  // ID: a desktop added or removed during the wait shifts the positions
+  it('should read the current virtual desktop from the registry and wait until it names the target', () => {
+    expect(source).toMatch(/case "beforeswitch":/);
+    expect(source).toMatch(/case "awaitdesktop":/);
+    expect(source).toMatch(/@"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\VirtualDesktops"/);
+    const current = method('static int CurrentDesktop(');
+    expect(current).toMatch(/GetValue\("VirtualDesktopIDs"\)/);
+    expect(current).toMatch(/GetValue\("CurrentVirtualDesktop"\)/);
+    expect(current).toMatch(/current\.Length != 16/);
+    expect(current).toMatch(/list\.Length % 16 != 0/);
+    expect(current).toMatch(/BitConverter\.ToString\(list, i \* 16, 16\)/);
+    const before = method('static string BeforeSwitch(');
+    expect(before).toMatch(/"desktop " \+ index/);
+    expect(before).toMatch(/string\.Join\(",", ids\)/);
+    expect(before).toMatch(/"windows " \+ ShownWindows\(\)/);
+    const wait = method('static string AwaitDesktop(');
+    expect(wait).toMatch(/index >= 0 && ids\[index\] == target/);
+    expect(wait).toMatch(/"switched "/);
+    expect(wait).toMatch(/"timeout \{0\} \{1\}", index, ids\.Length/);
+    expect(wait).toMatch(/Thread\.Sleep\(25\)/);
+    // The target is the last check before the timeout: a switch that ends at the deadline counts
+    expect(wait.indexOf('"switched "')).toBeLessThan(wait.indexOf('"timeout'));
+  });
+
+  // Where the registry does not say (Windows 10 keeps the current desktop per session elsewhere),
   // desktop_key lists the windows on screen before the switch and waits for one of them to be cloaked
   it('should list the windows on screen and wait until one of them is cloaked', () => {
-    expect(source).toMatch(/case "shown":/);
+    expect(source).not.toMatch(/case "shown":/);
     expect(source).toMatch(/case "awaitcloak":/);
     expect(method('static string ShownWindows(')).toMatch(/IsWindowVisible\(hWnd\) && !IsIconic\(hWnd\) && !IsCloaked\(hWnd\)/);
     const wait = method('static string AwaitCloak(');

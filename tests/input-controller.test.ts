@@ -307,33 +307,43 @@ describe('InputController', () => {
   });
 
   // Windows cloaks the windows of the desktop left behind only when the switch animation ends,
-  // about 0.9 s after ctrl+win+right (measured on Win-Dev); a ref click before that would pass the
-  // frame check and land on the next desktop, so the key press waits until one of them is cloaked
+  // 0.5 to 1.0 s after ctrl+win+right (measured on Win-Dev); a ref click before that would pass the
+  // frame check and land on the next desktop, so the key press waits for the end of the switch.
+  // Windows 11 names the current desktop in the registry, and that value changed within 40 ms after
+  // the last window was cloaked in every measured switch, also when leaving a desktop with no window
+  // of its own; where the registry does not say, one of the windows on screen before has to cloak
   describe('key (Windows - virtual desktop switch)', () => {
+    const IDS = ['A'.repeat(32), 'B'.repeat(32), 'C'.repeat(32), 'D'.repeat(32), 'E'.repeat(32)];
+    /** The helper's answer to beforeswitch: the current position and the desktops' IDs in order */
+    const desktop = (index: number, count = 4) => `desktop ${index} ${IDS.slice(0, count).join(',')}`;
+
     beforeEach(() => {
       vi.stubGlobal('process', { ...process, platform: 'win32' });
-      mockWinRequest.mockImplementation(async (command: string) => (command === 'shown' ? '101,202' : 'cloaked 912'));
+      mockWinRequest.mockImplementation(async (command: string) =>
+        (command === 'beforeswitch' ? desktop(1) : 'switched 812'));
     });
 
     afterEach(() => {
       vi.unstubAllGlobals();
+      vi.useRealTimers();
     });
 
-    it.each(['ctrl+win+right', 'win+ctrl+left', 'ctrl+super+right'])(
-      'should wait after %s until a window shown before is cloaked',
-      async (key) => {
-        const note = await controller.key({ key });
+    it.each([
+      ['ctrl+win+right', 2, 'desktop 3 of 4'],
+      ['win+ctrl+left', 0, 'desktop 1 of 4'],
+      ['ctrl+super+right', 2, 'desktop 3 of 4'],
+    ])('should wait after %s until Windows names the next desktop as the current one', async (key, target, now) => {
+      const note = await controller.key({ key });
 
-        expect(mockWinRequest).toHaveBeenCalledTimes(2);
-        expect(mockWinRequest).toHaveBeenNthCalledWith(1, 'shown');
-        expect(mockWinRequest).toHaveBeenNthCalledWith(2, 'awaitcloak', ['2000', '101,202'], expect.any(Number));
-        expect(robot.keyTap).toHaveBeenCalledTimes(1);
-        const tap = vi.mocked(robot.keyTap).mock.invocationCallOrder[0]!;
-        expect(mockWinRequest.mock.invocationCallOrder[0]!).toBeLessThan(tap);
-        expect(tap).toBeLessThan(mockWinRequest.mock.invocationCallOrder[1]!);
-        expect(note).toBe('Waited 0.9 s until the desktop switch was complete.');
-      },
-    );
+      expect(mockWinRequest).toHaveBeenCalledTimes(2);
+      expect(mockWinRequest).toHaveBeenNthCalledWith(1, 'beforeswitch');
+      expect(mockWinRequest).toHaveBeenNthCalledWith(2, 'awaitdesktop', ['2000', IDS[target]], expect.any(Number));
+      expect(robot.keyTap).toHaveBeenCalledTimes(1);
+      const tap = vi.mocked(robot.keyTap).mock.invocationCallOrder[0]!;
+      expect(mockWinRequest.mock.invocationCallOrder[0]!).toBeLessThan(tap);
+      expect(tap).toBeLessThan(mockWinRequest.mock.invocationCallOrder[1]!);
+      expect(note).toBe(`Waited 0.8 s until the desktop switch was complete; now on ${now}.`);
+    });
 
     it('should give the helper longer than the wait itself', async () => {
       await controller.key({ key: 'ctrl+win+right' });
@@ -341,26 +351,190 @@ describe('InputController', () => {
       expect(mockWinRequest.mock.calls[1]![2]).toBeGreaterThan(2000);
     });
 
-    // The windows shown before the first press cloak when the first switch ends; whether Windows
-    // queues the later ones or drops them while it animates is not measured
-    it('should wait once for a repeated switch, after the last press, and say it waited for the first', async () => {
+    // Windows queues the presses (measured: two from the first desktop landed on the third, the
+    // second switch ending 1.6 s after the first), so the wait is for the last desktop, 2 s per switch
+    it('should wait for the desktop the last press goes to', async () => {
+      mockWinRequest.mockImplementation(async (command: string) =>
+        (command === 'beforeswitch' ? desktop(0) : 'switched 2104'));
+
       const note = await controller.key({ key: 'ctrl+win+right', repeat: 2 });
 
       expect(robot.keyTap).toHaveBeenCalledTimes(2);
-      expect(mockWinRequest.mock.calls.map((call) => call[0])).toEqual(['shown', 'awaitcloak']);
+      expect(mockWinRequest).toHaveBeenNthCalledWith(2, 'awaitdesktop', ['4000', IDS[2]], expect.any(Number));
       expect(vi.mocked(robot.keyTap).mock.invocationCallOrder[1]!).toBeLessThan(mockWinRequest.mock.invocationCallOrder[1]!);
-      expect(note).toBe('Waited 0.9 s until the first desktop switch was complete; the others may still be running.');
+      expect(note).toBe('Waited 2.1 s until the 2 desktop switches were complete; now on desktop 3 of 4.');
     });
 
-    // A desktop with no window of its own also ends here; "did not change" would invite another press
-    it('should say when no window shown before was cloaked in time, and send to a screenshot', async () => {
-      mockWinRequest.mockImplementation(async (command: string) => (command === 'shown' ? '101,202' : 'timeout'));
+    // A fixed helper timeout would end the helper in the middle of a long queued wait
+    it('should give the helper longer than a wait for several switches', async () => {
+      mockWinRequest.mockImplementation(async (command: string) =>
+        (command === 'beforeswitch' ? desktop(0) : 'switched 3300'));
+
+      await controller.key({ key: 'ctrl+win+right', repeat: 3 });
+
+      expect(mockWinRequest.mock.calls[1]![1]).toEqual(['6000', IDS[3]]);
+      expect(mockWinRequest.mock.calls[1]![2]).toBeGreaterThan(6000);
+    });
+
+    // A press with no desktop in its direction switches nothing (measured: no preview, no change)
+    it('should wait only for the switches there are desktops for', async () => {
+      mockWinRequest.mockImplementation(async (command: string) =>
+        (command === 'beforeswitch' ? desktop(2) : 'switched 790'));
+
+      const note = await controller.key({ key: 'ctrl+win+right', repeat: 3 });
+
+      expect(robot.keyTap).toHaveBeenCalledTimes(3);
+      expect(mockWinRequest).toHaveBeenNthCalledWith(2, 'awaitdesktop', ['2000', IDS[3]], expect.any(Number));
+      expect(note).toBe('Waited 0.8 s until the desktop switch was complete; now on desktop 4 of 4. ' +
+        'The other 2 presses had no desktop to go to.');
+    });
+
+    it.each([
+      ['ctrl+win+right', desktop(3), 'There is no desktop to the right of this one (desktop 4 of 4); nothing switched.'],
+      ['ctrl+win+left', desktop(0), 'There is no desktop to the left of this one (desktop 1 of 4); nothing switched.'],
+      ['ctrl+win+left', desktop(0, 1), 'There is no desktop to the left of this one (desktop 1 of 1); nothing switched.'],
+    ])('should press %s but not wait where there is no desktop in that direction', async (key, before, note) => {
+      mockWinRequest.mockImplementation(async () => before);
+
+      expect(await controller.key({ key })).toBe(note);
+      expect(robot.keyTap).toHaveBeenCalledTimes(1);
+      expect(mockWinRequest).toHaveBeenCalledTimes(1);
+    });
+
+    // A program that claims ctrl+win for itself turns the press into win+arrow, which switches nothing.
+    // The helper names the position and count Windows has at the end: a desktop added or removed
+    // during the wait changes both
+    it('should say which desktop Windows names when the switch did not end in time', async () => {
+      mockWinRequest.mockImplementation(async (command: string) =>
+        (command === 'beforeswitch' ? desktop(1) : 'timeout 1 5'));
 
       const note = await controller.key({ key: 'ctrl+win+right' });
 
-      expect(note).toContain('No window shown before the switch was hidden within 2 s');
-      expect(note).toContain('no window of its own');
-      expect(note).toContain('take a screenshot before pressing again');
+      expect(note).toBe('The desktop switch to desktop 3 of 4 did not end within 2 s: Windows names desktop 2 of 5 ' +
+        'as the current one. Take a screenshot before pressing again.');
+    });
+
+    it('should say so when the registry stopped naming the current desktop during the wait', async () => {
+      mockWinRequest.mockImplementation(async (command: string) =>
+        (command === 'beforeswitch' ? desktop(1) : 'timeout -1 4'));
+
+      const note = await controller.key({ key: 'ctrl+win+right' });
+
+      expect(note).toContain('did not end within 2 s: Windows names none of its desktops as the current one');
+      expect(note).toContain('Take a screenshot before pressing again.');
+    });
+
+    // The registry names the desktop before a switch still running, and Windows queues the next
+    // press behind it: read while one runs, the target would be one desktop short
+    describe('one switch after another', () => {
+      it('should read where a switch starts only after the switch before it has ended', async () => {
+        let endFirst: (answer: string) => void = () => {};
+        let current = 0;
+        mockWinRequest.mockImplementation(async (command: string) => {
+          if (command === 'beforeswitch') return desktop(current);
+          if (current === 0) {
+            return new Promise<string>((resolve) => {
+              endFirst = (answer) => { current = 1; resolve(answer); };
+            });
+          }
+          current = 2;
+          return 'switched 700';
+        });
+
+        const first = controller.key({ key: 'ctrl+win+right' });
+        const second = controller.key({ key: 'ctrl+win+right' });
+        await vi.waitFor(() => expect(mockWinRequest).toHaveBeenCalledTimes(2));
+        await new Promise((resolve) => setTimeout(resolve, 20));
+
+        expect(mockWinRequest.mock.calls.map((call) => call[0])).toEqual(['beforeswitch', 'awaitdesktop']);
+        expect(robot.keyTap).toHaveBeenCalledTimes(1);
+
+        endFirst('switched 750');
+
+        expect(await first).toBe('Waited 0.8 s until the desktop switch was complete; now on desktop 2 of 4.');
+        expect(await second).toBe('Waited 0.7 s until the desktop switch was complete; now on desktop 3 of 4.');
+        expect(mockWinRequest.mock.calls.map((call) => call[1])).toEqual([
+          undefined, ['2000', IDS[1]], undefined, ['2000', IDS[2]],
+        ]);
+      });
+
+      // A press that could not wait may still be switching: the next switch gives it the longest wait
+      it('should let a switch that could not wait end before the next one reads where it starts', async () => {
+        vi.useFakeTimers();
+        mockWinIdle.mockReturnValueOnce(false);
+
+        const first = await controller.key({ key: 'ctrl+win+right' });
+        const second = controller.key({ key: 'ctrl+win+right' });
+        await vi.advanceTimersByTimeAsync(1990);
+
+        expect(first).toContain('could not wait for the end of the desktop switch');
+        expect(mockWinRequest).not.toHaveBeenCalled();
+
+        await vi.advanceTimersByTimeAsync(20);
+        expect(await second).toContain('now on desktop 3 of 4');
+        expect(mockWinRequest).toHaveBeenNthCalledWith(1, 'beforeswitch');
+      });
+
+      it('should not hold other keys behind a desktop switch', async () => {
+        mockWinRequest.mockImplementation(async (command: string) =>
+          (command === 'beforeswitch' ? desktop(1) : new Promise<string>(() => {})));
+
+        void controller.key({ key: 'ctrl+win+right' });
+        await vi.waitFor(() => expect(mockWinRequest).toHaveBeenCalledTimes(2));
+
+        expect(await controller.key({ key: 'enter' })).toBeUndefined();
+        expect(robot.keyTap).toHaveBeenLastCalledWith('enter');
+      });
+    });
+
+    describe('where the registry does not name the current desktop', () => {
+      beforeEach(() => {
+        mockWinRequest.mockImplementation(async (command: string) =>
+          (command === 'beforeswitch' ? 'windows 101,202' : 'cloaked 912'));
+      });
+
+      it('should wait until a window shown before is cloaked', async () => {
+        const note = await controller.key({ key: 'ctrl+win+right' });
+
+        expect(mockWinRequest).toHaveBeenNthCalledWith(1, 'beforeswitch');
+        expect(mockWinRequest).toHaveBeenNthCalledWith(2, 'awaitcloak', ['2000', '101,202'], expect.any(Number));
+        expect(mockWinRequest.mock.calls[1]![2]).toBeGreaterThan(2000);
+        expect(note).toBe('Waited 0.9 s until the desktop switch was complete.');
+      });
+
+      // The windows shown before the first press cloak when the first switch ends
+      it('should wait once for a repeated switch, after the last press, and say it waited for the first', async () => {
+        const note = await controller.key({ key: 'ctrl+win+right', repeat: 2 });
+
+        expect(robot.keyTap).toHaveBeenCalledTimes(2);
+        expect(mockWinRequest.mock.calls.map((call) => call[0])).toEqual(['beforeswitch', 'awaitcloak']);
+        expect(vi.mocked(robot.keyTap).mock.invocationCallOrder[1]!).toBeLessThan(mockWinRequest.mock.invocationCallOrder[1]!);
+        expect(note).toBe('Waited 0.9 s until the first desktop switch was complete; the others may still be running.');
+      });
+
+      // A desktop with no window of its own also ends here; "did not change" would invite another press
+      it('should say when no window shown before was cloaked in time, and send to a screenshot', async () => {
+        mockWinRequest.mockImplementation(async (command: string) =>
+          (command === 'beforeswitch' ? 'windows 101,202' : 'timeout'));
+
+        const note = await controller.key({ key: 'ctrl+win+right' });
+
+        expect(note).toContain('No window shown before the switch was hidden within 2 s');
+        expect(note).toContain('no window of its own');
+        expect(note).toContain('take a screenshot before pressing again');
+      });
+
+      // The answer line keeps the space after "windows" when the list is empty
+      it.each(['windows ', 'windows'])('should not wait when no window was shown before the switch (%j)', async (answer) => {
+        mockWinRequest.mockImplementation(async (command: string) =>
+          (command === 'beforeswitch' ? answer : 'cloaked 900'));
+
+        const note = await controller.key({ key: 'ctrl+win+right' });
+
+        expect(robot.keyTap).toHaveBeenCalledTimes(1);
+        expect(mockWinRequest).toHaveBeenCalledTimes(1);
+        expect(note).toContain('could not wait for the end of the desktop switch (no window was shown before it)');
+      });
     });
 
     // Like the active-window lookups: the press is what was asked for, so it never waits behind a
@@ -376,18 +550,8 @@ describe('InputController', () => {
       expect(note).toContain('could not wait for the end of the desktop switch (the helper was busy or not started)');
     });
 
-    it('should not wait when no window was shown before the switch', async () => {
-      mockWinRequest.mockImplementation(async (command: string) => (command === 'shown' ? '' : 'cloaked 900'));
-
-      const note = await controller.key({ key: 'ctrl+win+right' });
-
-      expect(robot.keyTap).toHaveBeenCalledTimes(1);
-      expect(mockWinRequest).toHaveBeenCalledTimes(1);
-      expect(note).toContain('could not wait for the end of the desktop switch');
-    });
-
     // The key press is what was asked for; the wait only adds safety
-    it('should still press the keys when the windows cannot be listed', async () => {
+    it('should still press the keys when the state before cannot be read', async () => {
       mockWinRequest.mockRejectedValue(new Error('PowerShell could not start'));
 
       const note = await controller.key({ key: 'ctrl+win+right' });
@@ -397,10 +561,22 @@ describe('InputController', () => {
       expect(note).toContain('could not wait for the end of the desktop switch (PowerShell could not start)');
     });
 
+    it.each([
+      ['an answer before it cannot read', async (command: string) => (command === 'beforeswitch' ? 'desktop 1 4' : 'switched 1')],
+      ['an answer after it cannot read', async (command: string) => (command === 'beforeswitch' ? desktop(1) : 'done')],
+    ])('should not wait on %s', async (_, answer) => {
+      mockWinRequest.mockImplementation(answer);
+
+      const note = await controller.key({ key: 'ctrl+win+right' });
+
+      expect(robot.keyTap).toHaveBeenCalledTimes(1);
+      expect(note).toContain('could not wait for the end of the desktop switch (unexpected answer');
+    });
+
     it('should not fail once the keys went out when the wait fails', async () => {
       mockWinRequest.mockImplementation(async (command: string) => {
-        if (command === 'shown') return '101,202';
-        throw new Error('CoDriver: the helper did not answer awaitcloak');
+        if (command === 'beforeswitch') return desktop(1);
+        throw new Error('CoDriver: the helper did not answer awaitdesktop');
       });
 
       const note = await controller.key({ key: 'ctrl+win+right' });

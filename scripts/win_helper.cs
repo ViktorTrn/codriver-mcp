@@ -25,6 +25,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using System.Windows.Automation;
+using Microsoft.Win32;
 
 public static class CoDriverWinHelper {
     [DllImport("user32.dll")]
@@ -166,8 +167,10 @@ public static class CoDriverWinHelper {
             case "frame":
                 Unaware();
                 return Frame(int.Parse(Arg(parts, 1), CultureInfo.InvariantCulture));
-            case "shown":
-                return ShownWindows();
+            case "beforeswitch":
+                return BeforeSwitch();
+            case "awaitdesktop":
+                return AwaitDesktop(int.Parse(Arg(parts, 1), CultureInfo.InvariantCulture), Arg(parts, 2));
             case "awaitcloak":
                 return AwaitCloak(int.Parse(Arg(parts, 1), CultureInfo.InvariantCulture), Arg(parts, 2));
             case "uia":
@@ -378,8 +381,63 @@ public static class CoDriverWinHelper {
             rect.Left, rect.Top, rect.Right - rect.Left, rect.Bottom - rect.Top);
     }
 
+    const string VirtualDesktopsKey = @"Software\Microsoft\Windows\CurrentVersion\Explorer\VirtualDesktops";
+
+    /// The virtual desktops' IDs (32 hex digits each) in the order ctrl+win+left/right goes through
+    /// them, and the position of the current one; -1 where the registry does not say. Windows 11 keeps
+    /// both here (measured on Win-Dev: switching right went through VirtualDesktopIDs in order);
+    /// Windows 10 keeps the current desktop per session elsewhere, and with one desktop the list may
+    /// be missing
+    static int CurrentDesktop(out string[] ids) {
+        ids = new string[0];
+        using (RegistryKey key = Registry.CurrentUser.OpenSubKey(VirtualDesktopsKey)) {
+            if (key == null) return -1;
+            byte[] list = key.GetValue("VirtualDesktopIDs") as byte[];
+            byte[] current = key.GetValue("CurrentVirtualDesktop") as byte[];
+            if (list == null || current == null || current.Length != 16 || list.Length % 16 != 0) return -1;
+            string now = BitConverter.ToString(current).Replace("-", "");
+            ids = new string[list.Length / 16];
+            int index = -1;
+            for (int i = 0; i < ids.Length; i++) {
+                ids[i] = BitConverter.ToString(list, i * 16, 16).Replace("-", "");
+                if (ids[i] == now) index = i;
+            }
+            return index;
+        }
+    }
+
+    /// Before ctrl+win+left/right: "desktop <index> <ids>" where the registry names the current
+    /// virtual desktop, so that desktop_key can wait for the one it goes to (AwaitDesktop); otherwise
+    /// "windows <handles>", the windows on screen, one of which cloaks when the switch ends (AwaitCloak)
+    static string BeforeSwitch() {
+        string[] ids;
+        int index = CurrentDesktop(out ids);
+        if (index >= 0) return "desktop " + index.ToString(CultureInfo.InvariantCulture) + " " + string.Join(",", ids);
+        return "windows " + ShownWindows();
+    }
+
+    /// Waits until the registry names the virtual desktop with the ID target as the current one and
+    /// answers "switched <ms>", or after timeoutMs "timeout <index> <count>": the position it names
+    /// then (-1 where it names none of its desktops) among how many. By ID, since a desktop added or
+    /// removed during the wait shifts the positions. Measured on Win-Dev: the value changed within
+    /// 40 ms after the last window of the desktop left behind was cloaked, also where that desktop had
+    /// no window of its own and nothing cloaked; with queued presses it changes once per switch
+    static string AwaitDesktop(int timeoutMs, string target) {
+        var clock = Stopwatch.StartNew();
+        while (true) {
+            string[] ids;
+            int index = CurrentDesktop(out ids);
+            if (index >= 0 && ids[index] == target)
+                return "switched " + clock.ElapsedMilliseconds.ToString(CultureInfo.InvariantCulture);
+            if (clock.ElapsedMilliseconds >= timeoutMs)
+                return string.Format(CultureInfo.InvariantCulture, "timeout {0} {1}", index, ids.Length);
+            Thread.Sleep(25);
+        }
+    }
+
     /// The top-level windows on screen now (visible, not minimized, not cloaked) as handles separated
     /// by commas, titled or not: desktop_key hands them to AwaitCloak across a virtual desktop switch
+    /// where the registry does not name the current desktop
     static string ShownWindows() {
         var handles = new List<string>();
         EnumWindows((hWnd, lParam) => {
