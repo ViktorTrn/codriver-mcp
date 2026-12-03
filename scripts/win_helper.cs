@@ -166,6 +166,10 @@ public static class CoDriverWinHelper {
             case "frame":
                 Unaware();
                 return Frame(int.Parse(Arg(parts, 1), CultureInfo.InvariantCulture));
+            case "shown":
+                return ShownWindows();
+            case "awaitcloak":
+                return AwaitCloak(int.Parse(Arg(parts, 1), CultureInfo.InvariantCulture), Arg(parts, 2));
             case "uia":
                 Unaware();
                 return ReadTree(Arg(parts, 1), int.Parse(Arg(parts, 2), CultureInfo.InvariantCulture));
@@ -356,18 +360,52 @@ public static class CoDriverWinHelper {
 
     const int DWMWA_CLOAKED = 14;
 
+    /// Cloaked by DWM: on another virtual desktop, among other reasons, while IsWindowVisible says yes
+    static bool IsCloaked(IntPtr hWnd) {
+        int cloaked;
+        return DwmGetWindowAttribute(hWnd, DWMWA_CLOAKED, out cloaked, sizeof(int)) == 0 && cloaked != 0;
+    }
+
     /// Where a window lies now, as ListWindows gives it, or null where it is not on screen: gone,
     /// minimized, or cloaked, which windows on another virtual desktop are. ListWindows keeps
     /// minimized and cloaked windows, both stay visible to IsWindowVisible, so a ref click asks here
     static string Frame(int handle) {
         IntPtr hWnd = new IntPtr(handle);
-        if (!IsWindow(hWnd) || !IsWindowVisible(hWnd) || IsIconic(hWnd)) return "null";
-        int cloaked;
-        if (DwmGetWindowAttribute(hWnd, DWMWA_CLOAKED, out cloaked, sizeof(int)) == 0 && cloaked != 0) return "null";
+        if (!IsWindow(hWnd) || !IsWindowVisible(hWnd) || IsIconic(hWnd) || IsCloaked(hWnd)) return "null";
         RECT rect;
         if (!GetWindowRect(hWnd, out rect)) return "null";
         return string.Format(CultureInfo.InvariantCulture, "{{\"x\":{0},\"y\":{1},\"width\":{2},\"height\":{3}}}",
             rect.Left, rect.Top, rect.Right - rect.Left, rect.Bottom - rect.Top);
+    }
+
+    /// The top-level windows on screen now (visible, not minimized, not cloaked) as handles separated
+    /// by commas, titled or not: desktop_key hands them to AwaitCloak across a virtual desktop switch
+    static string ShownWindows() {
+        var handles = new List<string>();
+        EnumWindows((hWnd, lParam) => {
+            if (IsWindowVisible(hWnd) && !IsIconic(hWnd) && !IsCloaked(hWnd))
+                handles.Add(((int)hWnd).ToString(CultureInfo.InvariantCulture));
+            return true;
+        }, IntPtr.Zero);
+        return string.Join(",", handles);
+    }
+
+    /// Waits until one of the given windows is cloaked and answers "cloaked <ms>", or "timeout" after
+    /// timeoutMs. Windows cloaks the windows of the desktop left behind only when the switch
+    /// animation ends (about 0.9 s after ctrl+win+right on Win-Dev); until then a ref of one of them
+    /// would pass Frame. Windows shown on all desktops (the taskbar) never cloak, and are harmless here
+    static string AwaitCloak(int timeoutMs, string list) {
+        var handles = new List<IntPtr>();
+        foreach (string part in list.Split(new[] { ',' }, StringSplitOptions.RemoveEmptyEntries))
+            handles.Add(new IntPtr(int.Parse(part, CultureInfo.InvariantCulture)));
+        var clock = Stopwatch.StartNew();
+        while (true) {
+            foreach (IntPtr hWnd in handles)
+                if (IsWindow(hWnd) && IsCloaked(hWnd))
+                    return "cloaked " + clock.ElapsedMilliseconds.ToString(CultureInfo.InvariantCulture);
+            if (clock.ElapsedMilliseconds >= timeoutMs) return "timeout";
+            Thread.Sleep(25);
+        }
     }
 
     /// The foreground window as listed by ListWindows, or null when that would not list it

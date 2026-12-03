@@ -45,6 +45,30 @@ afterAll(async () => {
   await Promise.all(clients.map((client) => client.close()));
 });
 
+describe('desktop_key', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  // On Windows a desktop switch reports how long it waited for its end
+  it('should pass on what the key press reports', async () => {
+    const call = await connect();
+    vi.mocked(inputController.key).mockResolvedValueOnce('Waited 0.9 s until the desktop switch was complete.');
+
+    const { text } = await call('desktop_key', { key: 'ctrl+win+right' });
+
+    expect(text).toBe('Pressed: ctrl+win+right\nWaited 0.9 s until the desktop switch was complete.');
+  });
+
+  it('should report a plain key press alone', async () => {
+    const call = await connect();
+
+    const { text } = await call('desktop_key', { key: 'enter' });
+
+    expect(text).toBe('Pressed: enter');
+  });
+});
+
 describe('desktop_type active window check', () => {
   beforeEach(() => {
     vi.clearAllMocks();

@@ -485,6 +485,13 @@ describe('WinHelper', () => {
 describe('scripts/win_helper.cs', () => {
   const source = readFileSync(fileURLToPath(new URL('../scripts/win_helper.cs', import.meta.url)), 'utf8');
 
+  /** One method of the source, from its signature to its closing brace at class level */
+  function method(signature: string): string {
+    const start = source.indexOf(signature);
+    if (start < 0) return '';
+    return source.slice(start, source.indexOf('\n    }\n', start) + 6);
+  }
+
   // Each command keeps the DPI awareness of the per-call PowerShell script it replaces
   it.each(['windows', 'active', 'focus', 'uia', 'frame'])('should run %s DPI-unaware, like a fresh powershell.exe', (command) => {
     expect(source).toMatch(new RegExp(`case "${command}":\\s*Unaware\\(\\);`));
@@ -529,10 +536,23 @@ describe('scripts/win_helper.cs', () => {
   // A ref click must not go to the place of a window that is minimized or on another virtual
   // desktop: both stay in the window list, with IsWindowVisible true
   it('should not give a frame for a window that is gone, minimized or cloaked', () => {
-    const frame = source.slice(source.indexOf('static string Frame('), source.indexOf('static string Frame(') + 1200);
+    const frame = method('static string Frame(');
     expect(frame).toMatch(/!IsWindow\(hWnd\)/);
     expect(frame).toMatch(/IsIconic\(hWnd\)/);
-    expect(frame).toMatch(/DwmGetWindowAttribute\(hWnd, DWMWA_CLOAKED/);
+    expect(frame).toMatch(/IsCloaked\(hWnd\)/);
+    expect(method('static bool IsCloaked(')).toMatch(/DwmGetWindowAttribute\(hWnd, DWMWA_CLOAKED/);
+  });
+
+  // Windows cloaks the windows of the desktop left behind only when the switch animation ends, so
+  // desktop_key lists the windows on screen before the switch and waits for one of them to be cloaked
+  it('should list the windows on screen and wait until one of them is cloaked', () => {
+    expect(source).toMatch(/case "shown":/);
+    expect(source).toMatch(/case "awaitcloak":/);
+    expect(method('static string ShownWindows(')).toMatch(/IsWindowVisible\(hWnd\) && !IsIconic\(hWnd\) && !IsCloaked\(hWnd\)/);
+    const wait = method('static string AwaitCloak(');
+    expect(wait).toMatch(/IsWindow\(hWnd\) && IsCloaked\(hWnd\)/);
+    expect(wait).toMatch(/"cloaked "/);
+    expect(wait).toMatch(/return "timeout"/);
   });
 
   it('should press and release every typed character', () => {

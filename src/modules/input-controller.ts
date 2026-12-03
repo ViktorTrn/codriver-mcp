@@ -67,6 +67,9 @@ const KEY_MAP: Record<string, string> = {
   plus: '+',
 };
 
+/** Longest wait for the end of a virtual desktop switch on Windows (about 0.9 s on Win-Dev) */
+const DESKTOP_SWITCH_TIMEOUT_MS = 2000;
+
 // Modifier keys that robotjs treats as modifiers in keyTap
 const MODIFIER_KEYS = new Set(['control', 'command', 'alt', 'shift']);
 
@@ -115,6 +118,12 @@ const MAC_MODIFIER_FLAGS: Record<string, number> = {
   alt: CG_FLAG.alt,
   command: CG_FLAG.command,
 };
+
+/** ctrl+win+left/right, in any order of the modifiers: switches the virtual desktop on Windows */
+function isDesktopSwitch(modifiers: string[], mainKey: string): boolean {
+  return (mainKey === 'left' || mainKey === 'right') &&
+    modifiers.length === 2 && modifiers.includes('control') && modifiers.includes('command');
+}
 
 /**
  * Resolve a user-friendly key name to robotjs key name.
@@ -189,9 +198,10 @@ export class InputController {
   }
 
   /**
-   * Press a key or key combination (e.g. "ctrl+c", "enter", "alt+tab")
+   * Press a key or key combination (e.g. "ctrl+c", "enter", "alt+tab"). Returns a note where the
+   * press has more to report: on Windows how long a virtual desktop switch took to end.
    */
-  async key(options: KeyOptions): Promise<void> {
+  async key(options: KeyOptions): Promise<string | undefined> {
     const { key, repeat = 1 } = options;
     ensureInputSupported();
 
@@ -216,8 +226,13 @@ export class InputController {
     const flaggedKey = process.platform === 'darwin' ? MAC_FLAGGED_KEYS[mainKey] : undefined;
     if (flaggedKey) {
       await this.keyMacOS(flaggedKey.keyCode, flaggedKey.flags, modifiers, repeat);
-      return;
+      return undefined;
     }
+
+    // ctrl+win+left/right: the windows on screen before the switch, whose cloaking marks its end
+    const shown = process.platform === 'win32' && isDesktopSwitch(modifiers, mainKey)
+      ? await this.shownWindows()
+      : undefined;
 
     for (let i = 0; i < repeat; i++) {
       if (modifiers.length > 0) {
@@ -233,6 +248,54 @@ export class InputController {
 
     if (process.platform === 'darwin' && modifiers.length > 0) {
       await this.releaseMacOS(modifiers);
+    }
+    return shown === undefined ? undefined : this.awaitDesktopSwitch(shown, repeat);
+  }
+
+  /**
+   * The windows on screen before a desktop switch, or why they are not known. Like the
+   * active-window lookups, only while the helper is idle: the press is what was asked for, so it
+   * never waits behind a long UI Automation read or a helper start; wake() starts a missing helper
+   * for the next press, at most once in 30 s.
+   */
+  private async shownWindows(): Promise<string | Error> {
+    if (!winHelper.isIdle()) {
+      winHelper.wake();
+      return new Error('the helper was busy or not started');
+    }
+    return winHelper.request('shown').catch((error: unknown) => (error instanceof Error ? error : new Error(String(error))));
+  }
+
+  /**
+   * Wait until one of the windows shown before a virtual desktop switch is cloaked. Windows cloaks
+   * the windows of the desktop left behind only when the switch animation ends, about 0.9 s after
+   * ctrl+win+right (measured on Win-Dev); until then a ref of one of them passes the frame check of
+   * locateRef, and the click lands on the desktop switched to. Never throws: the keys went out.
+   */
+  private async awaitDesktopSwitch(shown: string | Error, repeat: number): Promise<string> {
+    const cannotWait = (reason: string) =>
+      `CoDriver could not wait for the end of the desktop switch (${reason}); ` +
+      'wait about a second before clicking a ref read before it.';
+    if (shown instanceof Error) return cannotWait(shown.message);
+    if (!shown) return cannotWait('no window was shown before it');
+    try {
+      const answer = await winHelper.request(
+        'awaitcloak', [String(DESKTOP_SWITCH_TIMEOUT_MS), shown], DESKTOP_SWITCH_TIMEOUT_MS + 5000,
+      );
+      const cloaked = /^cloaked (\d+)$/.exec(answer);
+      if (cloaked) {
+        const waited = `Waited ${(Number(cloaked[1]) / 1000).toFixed(1)} s until the`;
+        // The windows shown before the first press cloak when the first switch ends
+        return repeat > 1
+          ? `${waited} first desktop switch was complete; the others may still be running.`
+          : `${waited} desktop switch was complete.`;
+      }
+      if (answer !== 'timeout') return cannotWait(`unexpected answer "${answer}"`);
+      return `No window shown before the switch was hidden within ${DESKTOP_SWITCH_TIMEOUT_MS / 1000} s. ` +
+        'The desktop left behind may have had no window of its own (only minimized ones, or ones shown on all desktops), ' +
+        'there may be no desktop in that direction, or the switch took longer; take a screenshot before pressing again.';
+    } catch (error) {
+      return cannotWait(error instanceof Error ? error.message : String(error));
     }
   }
 

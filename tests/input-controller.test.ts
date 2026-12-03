@@ -306,6 +306,125 @@ describe('InputController', () => {
     });
   });
 
+  // Windows cloaks the windows of the desktop left behind only when the switch animation ends,
+  // about 0.9 s after ctrl+win+right (measured on Win-Dev); a ref click before that would pass the
+  // frame check and land on the next desktop, so the key press waits until one of them is cloaked
+  describe('key (Windows - virtual desktop switch)', () => {
+    beforeEach(() => {
+      vi.stubGlobal('process', { ...process, platform: 'win32' });
+      mockWinRequest.mockImplementation(async (command: string) => (command === 'shown' ? '101,202' : 'cloaked 912'));
+    });
+
+    afterEach(() => {
+      vi.unstubAllGlobals();
+    });
+
+    it.each(['ctrl+win+right', 'win+ctrl+left', 'ctrl+super+right'])(
+      'should wait after %s until a window shown before is cloaked',
+      async (key) => {
+        const note = await controller.key({ key });
+
+        expect(mockWinRequest).toHaveBeenCalledTimes(2);
+        expect(mockWinRequest).toHaveBeenNthCalledWith(1, 'shown');
+        expect(mockWinRequest).toHaveBeenNthCalledWith(2, 'awaitcloak', ['2000', '101,202'], expect.any(Number));
+        expect(robot.keyTap).toHaveBeenCalledTimes(1);
+        const tap = vi.mocked(robot.keyTap).mock.invocationCallOrder[0]!;
+        expect(mockWinRequest.mock.invocationCallOrder[0]!).toBeLessThan(tap);
+        expect(tap).toBeLessThan(mockWinRequest.mock.invocationCallOrder[1]!);
+        expect(note).toBe('Waited 0.9 s until the desktop switch was complete.');
+      },
+    );
+
+    it('should give the helper longer than the wait itself', async () => {
+      await controller.key({ key: 'ctrl+win+right' });
+
+      expect(mockWinRequest.mock.calls[1]![2]).toBeGreaterThan(2000);
+    });
+
+    // The windows shown before the first press cloak when the first switch ends; whether Windows
+    // queues the later ones or drops them while it animates is not measured
+    it('should wait once for a repeated switch, after the last press, and say it waited for the first', async () => {
+      const note = await controller.key({ key: 'ctrl+win+right', repeat: 2 });
+
+      expect(robot.keyTap).toHaveBeenCalledTimes(2);
+      expect(mockWinRequest.mock.calls.map((call) => call[0])).toEqual(['shown', 'awaitcloak']);
+      expect(vi.mocked(robot.keyTap).mock.invocationCallOrder[1]!).toBeLessThan(mockWinRequest.mock.invocationCallOrder[1]!);
+      expect(note).toBe('Waited 0.9 s until the first desktop switch was complete; the others may still be running.');
+    });
+
+    // A desktop with no window of its own also ends here; "did not change" would invite another press
+    it('should say when no window shown before was cloaked in time, and send to a screenshot', async () => {
+      mockWinRequest.mockImplementation(async (command: string) => (command === 'shown' ? '101,202' : 'timeout'));
+
+      const note = await controller.key({ key: 'ctrl+win+right' });
+
+      expect(note).toContain('No window shown before the switch was hidden within 2 s');
+      expect(note).toContain('no window of its own');
+      expect(note).toContain('take a screenshot before pressing again');
+    });
+
+    // Like the active-window lookups: the press is what was asked for, so it never waits behind a
+    // long UI Automation read or a helper start; wake() starts a missing helper for the next press
+    it('should press at once without waiting while the helper is busy or not started', async () => {
+      mockWinIdle.mockReturnValueOnce(false);
+
+      const note = await controller.key({ key: 'ctrl+win+right' });
+
+      expect(robot.keyTap).toHaveBeenCalledTimes(1);
+      expect(mockWinRequest).not.toHaveBeenCalled();
+      expect(winHelper.wake).toHaveBeenCalled();
+      expect(note).toContain('could not wait for the end of the desktop switch (the helper was busy or not started)');
+    });
+
+    it('should not wait when no window was shown before the switch', async () => {
+      mockWinRequest.mockImplementation(async (command: string) => (command === 'shown' ? '' : 'cloaked 900'));
+
+      const note = await controller.key({ key: 'ctrl+win+right' });
+
+      expect(robot.keyTap).toHaveBeenCalledTimes(1);
+      expect(mockWinRequest).toHaveBeenCalledTimes(1);
+      expect(note).toContain('could not wait for the end of the desktop switch');
+    });
+
+    // The key press is what was asked for; the wait only adds safety
+    it('should still press the keys when the windows cannot be listed', async () => {
+      mockWinRequest.mockRejectedValue(new Error('PowerShell could not start'));
+
+      const note = await controller.key({ key: 'ctrl+win+right' });
+
+      expect(robot.keyTap).toHaveBeenCalledTimes(1);
+      expect(mockWinRequest).toHaveBeenCalledTimes(1);
+      expect(note).toContain('could not wait for the end of the desktop switch (PowerShell could not start)');
+    });
+
+    it('should not fail once the keys went out when the wait fails', async () => {
+      mockWinRequest.mockImplementation(async (command: string) => {
+        if (command === 'shown') return '101,202';
+        throw new Error('CoDriver: the helper did not answer awaitcloak');
+      });
+
+      const note = await controller.key({ key: 'ctrl+win+right' });
+
+      expect(robot.keyTap).toHaveBeenCalledTimes(1);
+      expect(note).toContain('could not wait for the end of the desktop switch');
+    });
+
+    it.each(['ctrl+right', 'win+right', 'ctrl+win+d', 'ctrl+win+up'])('should not wait after %s', async (key) => {
+      const note = await controller.key({ key });
+
+      expect(mockWinRequest).not.toHaveBeenCalled();
+      expect(note).toBeUndefined();
+    });
+
+    it('should not wait on macOS, where the arrow goes through the Swift helper', async () => {
+      vi.stubGlobal('process', { ...process, platform: 'darwin' });
+
+      await controller.key({ key: 'ctrl+win+right' });
+
+      expect(mockWinRequest).not.toHaveBeenCalled();
+    });
+  });
+
   describe('key (macOS)', () => {
     // CGEventFlags: control 0x40000, shift 0x20000, command 0x100000,
     // numeric pad 0x200000, secondary fn 0x800000

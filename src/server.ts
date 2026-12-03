@@ -420,7 +420,8 @@ export function createServer({ indicator }: ServerOptions = {}): McpServer {
       title: 'Desktop Key',
       description:
         'Press a key or key combination. ' +
-        'Examples: "enter", "ctrl+c", "ctrl+shift+s", "alt+tab", "f5"',
+        'Examples: "enter", "ctrl+c", "ctrl+shift+s", "alt+tab", "f5". ' +
+        'On Windows, ctrl+win+left/right (switch the virtual desktop) returns once the switch is complete, after up to 2 s.',
       inputSchema: {
         key: z
           .string()
@@ -439,13 +440,13 @@ export function createServer({ indicator }: ServerOptions = {}): McpServer {
       },
     },
     async ({ key, repeat }) => {
-      await inputController.key({ key, repeat: repeat ?? 1 });
+      const note = await inputController.key({ key, repeat: repeat ?? 1 });
       await rememberActiveWindow();
       return {
         content: [
           {
             type: 'text' as const,
-            text: `Pressed: ${key}${(repeat ?? 1) > 1 ? ` x${repeat}` : ''}`,
+            text: `Pressed: ${key}${(repeat ?? 1) > 1 ? ` x${repeat}` : ''}` + (note ? `\n${note}` : ''),
           },
         ],
       };
